@@ -7200,29 +7200,11 @@ body.rss-ticker-hidden .pwa-update-banner {
         text-align: center;
     }
 
-    /* Zeile 1: Titel über gesamte Breite */
-    header h1 {
-        grid-column: 1 / -1;
-        grid-row: 1;
-        margin: 0 auto;
-        font-size: 1.25em;
-    }
-
-    /* Zeile 2: Uhrzeit & Datum über gesamte Breite */
-    #clock-container {
-        grid-column: 1 / -1;
-        grid-row: 2;
-        margin: 0 auto;
-        flex-wrap: wrap;
-        gap: 0.3rem;
-        font-size: 0.92em;
-    }
-
-    /* Zeile 3 links: Wetter-Container ordentlich im Fluss ohne Überlagerung */
+    /* Zeile 1 links: Wetter-Container ordentlich im Fluss ohne Überlagerung */
     #weather-container {
         position: static;
         grid-column: 1;
-        grid-row: 3;
+        grid-row: 1;
         justify-self: start;
         max-width: 100%;
         padding: 0.25rem 0.45rem;
@@ -7246,14 +7228,32 @@ body.rss-ticker-hidden .pwa-update-banner {
         font-size: 0.78rem;
     }
 
-    /* Zeile 3 rechts: Speicherpunkt, Menüoptionen und Ko-fi-Tasse nebeneinander */
+    /* Zeile 1 rechts: Speicherpunkt, Menüoptionen und Ko-fi-Tasse nebeneinander */
     .header-right-controls {
         position: static;
         grid-column: 2;
-        grid-row: 3;
+        grid-row: 1;
         justify-self: end;
         align-items: center;
         gap: 0.45rem;
+    }
+
+    /* Zeile 2: Titel über gesamte Breite */
+    header h1 {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        margin: 0 auto;
+        font-size: 1.25em;
+    }
+
+    /* Zeile 3: Uhrzeit & Datum über gesamte Breite */
+    #clock-container {
+        grid-column: 1 / -1;
+        grid-row: 3;
+        margin: 0 auto;
+        flex-wrap: wrap;
+        gap: 0.3rem;
+        font-size: 0.92em;
     }
 
     #save-status-indicator {
@@ -7304,7 +7304,7 @@ body.rss-ticker-hidden .pwa-update-banner {
         width: min(19.5rem, calc(100vw - 2rem));
     }
 
-    /* Zeile 5: Tabs kompakt über die gesamte Breite */
+    /* Zeile 5: Tabs kompakt und zentriert über die gesamte Breite */
     .tabs-container {
         grid-column: 1 / -1;
         grid-row: 5;
@@ -7313,6 +7313,7 @@ body.rss-ticker-hidden .pwa-update-banner {
     }
 
     #tabs {
+        justify-content: center;
         gap: 0.4rem 0.9rem;
     }
 
@@ -7339,5 +7340,18 @@ body.rss-ticker-hidden .pwa-update-banner {
 
     .pwa-update-actions {
         justify-content: center;
+    }
+}
+
+/* Smartphone-Hochformat (1-Spalten-Ansicht): Widgets nutzen sauber die gesamte Bildschirmbreite */
+@media (max-width: 640px) {
+    .widgets {
+        padding: 0 0.75rem;
+        gap: 1rem;
+    }
+
+    .widget-column {
+        width: 100%;
+        flex: 1 1 100%;
     }
 }
