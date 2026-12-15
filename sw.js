@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'clavis-explorer-pwa-';
-const CACHE_NAME = `${CACHE_PREFIX}v4`;
+const CACHE_NAME = `${CACHE_PREFIX}v5`;
 
 // Lokale App-Dateien, die für schnellen Start und Offline-Nutzung zwischengespeichert werden
 const APP_SHELL_ASSETS = [
@@ -35,6 +35,46 @@ self.addEventListener('message', (event) => {
     if (event.data && event.data.type === 'SKIP_WAITING') {
         self.skipWaiting();
     }
+});
+
+// Klick auf System-Benachrichtigungen (Timer, Kalender, Todo): App fokussieren & Alarm stoppen
+self.addEventListener('notificationclick', (event) => {
+    const notification = event.notification;
+    const tag = notification ? (notification.tag || '') : '';
+    const data = notification ? (notification.data || {}) : {};
+    if (notification) {
+        notification.close();
+    }
+
+    event.waitUntil(
+        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+            const matchingClient = clientList.find((client) => {
+                try {
+                    return new URL(client.url).origin === self.location.origin;
+                } catch (e) {
+                    return false;
+                }
+            }) || clientList[0];
+
+            if (matchingClient) {
+                try {
+                    matchingClient.postMessage({
+                        type: 'ALARM_NOTIFICATION_CLICK',
+                        tag,
+                        data
+                    });
+                } catch (e) {}
+                if (typeof matchingClient.focus === 'function') {
+                    return matchingClient.focus();
+                }
+                return undefined;
+            }
+            if (typeof self.clients.openWindow === 'function') {
+                return self.clients.openWindow('./');
+            }
+            return undefined;
+        })
+    );
 });
 
 self.addEventListener('activate', (event) => {

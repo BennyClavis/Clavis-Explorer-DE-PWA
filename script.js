@@ -26,6 +26,14 @@ document.addEventListener('DOMContentLoaded', () => {
     // Konstanten & Zustandsvariablen für Timer-, Translator- und TV/Videoplayer-Widgets (müssen VOR loadState() initialisiert sein!)
     let activeTitleBlinkInterval = null;
     const originalDocumentTitle = document.title || 'Clavis Explorer';
+    const MOBILE_TIMER_BG_STORAGE_KEY = 'clavisTimerMobileBgEnabled';
+    const activeAlarmDismissCallbacks = new Map();
+    const alarmAudioPool = {};
+    let alarmFallbackAudioCtx = null;
+    let alarmNotificationListenerInitialized = false;
+    let mobileTimerKeepAliveAudio = null;
+    let mobileTimerKeepAliveUrl = null;
+    let mobileTimerMediaSessionOwned = false;
     const TRANSLATOR_LANG_NAMES = {
         'de': 'Deutsch',
         'en': 'Englisch',
@@ -355,6 +363,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (widget && widget.timerStopwatchState && typeof widget.timerStopwatchState.testAlarmSound === 'function') {
                             widget.timerStopwatchState.testAlarmSound();
                         }
+                        closeAllMenus();
+                        break;
+                    case 'ts-toggle-mobile-bg':
+                        toggleMobileTimerBgEnabled();
                         closeAllMenus();
                         break;
                     case 'ts-clear-all':
@@ -2726,6 +2738,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 <li data-action="ts-add-timer">+ Neuer Timer</li>
                                 <li data-action="ts-add-stopwatch">+ Neue Stoppuhr</li>
                                 <li data-action="ts-test-sound">Alarmton testen (🔔)</li>
+                                <li data-action="ts-toggle-mobile-bg" title="Hält laufende Timer auf Smartphones (Android/iOS) auch bei ausgeschaltetem Display aktiv. Auf dem Desktop automatisch inaktiv.">${getMobileTimerBgMenuLabel()}</li>
                                 <li class="menu-separator"></li>
                                 <li data-action="ts-clear-all" class="menu-item-danger">Alle Einträge entfernen</li>` : ''}
                             ${type === 'translator' ? `
@@ -5943,7 +5956,419 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(renderResults, 50);
     }
 
-    // --- NEU: TIMER / STOPPUHR-WIDGET MIT ALARMTON2.MP3 & WEGKLICKBARER BENACHRICHTIGUNG ---
+    // --- NEU: ZENTRALE ALARM-, AUDIO-, SERVICE-WORKER-NOTIFICATION- & MOBIL-KEEP-ALIVE-HELFER ---
+
+    function isMobileTouchDevice() {
+        try {
+            if (navigator.userAgentData && typeof navigator.userAgentData.mobile === 'boolean') {
+                return navigator.userAgentData.mobile;
+            }
+        } catch (e) {}
+        return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(navigator.userAgent || '');
+    }
+
+    function isMobileTimerBgEnabled() {
+        try {
+            const stored = localStorage.getItem(MOBILE_TIMER_BG_STORAGE_KEY);
+            if (stored === '0' || stored === 'false') return false;
+            return true;
+        } catch (e) {
+            return true;
+        }
+    }
+
+    function getMobileTimerBgMenuLabel() {
+        return isMobileTimerBgEnabled()
+            ? '📱 Mobil-Hintergrundalarm: AN ✓'
+            : '📱 Mobil-Hintergrundalarm: AUS';
+    }
+
+    function updateAllMobileTimerBgMenuLabels() {
+        const label = getMobileTimerBgMenuLabel();
+        document.querySelectorAll('li[data-action="ts-toggle-mobile-bg"]').forEach(el => {
+            el.textContent = label;
+        });
+    }
+
+    function toggleMobileTimerBgEnabled() {
+        const nextVal = !isMobileTimerBgEnabled();
+        try {
+            localStorage.setItem(MOBILE_TIMER_BG_STORAGE_KEY, nextVal ? '1' : '0');
+        } catch (e) {}
+        updateAllMobileTimerBgMenuLabels();
+        syncMobileTimerKeepAlive();
+    }
+
+    function createSilentWavBlobUrl() {
+        if (mobileTimerKeepAliveUrl) return mobileTimerKeepAliveUrl;
+        const sampleRate = 8000;
+        const dataSize = sampleRate; // 1 Sekunde 8-Bit Mono PCM Stille
+        const buffer = new ArrayBuffer(44 + dataSize);
+        const view = new DataView(buffer);
+        const writeStr = (offset, str) => {
+            for (let i = 0; i < str.length; i++) {
+                view.setUint8(offset + i, str.charCodeAt(i));
+            }
+        };
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataSize, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true); // PCM
+        view.setUint16(22, 1, true); // Mono
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate, true);
+        view.setUint16(32, 1, true);
+        view.setUint16(34, 8, true); // 8-Bit
+        writeStr(36, 'data');
+        view.setUint32(40, dataSize, true);
+        new Uint8Array(buffer, 44).fill(0x80); // 0x80 = Nullpegel (Stille) bei 8-Bit unsigned PCM
+        const blob = new Blob([buffer], { type: 'audio/wav' });
+        mobileTimerKeepAliveUrl = URL.createObjectURL(blob);
+        return mobileTimerKeepAliveUrl;
+    }
+
+    function syncMobileTimerKeepAlive() {
+        // Auf Desktop-PCs niemals aktivieren, um Mediensteuerung / Tab-Symbole nicht zu beeinflussen
+        if (!isMobileTouchDevice() || !isMobileTimerBgEnabled()) {
+            if (mobileTimerKeepAliveAudio) {
+                try {
+                    mobileTimerKeepAliveAudio.pause();
+                    mobileTimerKeepAliveAudio.currentTime = 0;
+                } catch (e) {}
+            }
+            if (mobileTimerMediaSessionOwned && 'mediaSession' in navigator) {
+                try {
+                    navigator.mediaSession.playbackState = 'none';
+                } catch (e) {}
+                mobileTimerMediaSessionOwned = false;
+            }
+            return;
+        }
+
+        const runningTimers = [];
+        document.querySelectorAll('.widget[data-widget-type="timer-stopwatch"]').forEach(w => {
+            const st = w.timerStopwatchState;
+            if (!st || !Array.isArray(st.items)) return;
+            st.items.forEach(it => {
+                if (it.running && it.kind === 'timer') {
+                    runningTimers.push(it);
+                }
+            });
+        });
+
+        if (runningTimers.length === 0) {
+            if (mobileTimerKeepAliveAudio) {
+                try {
+                    mobileTimerKeepAliveAudio.pause();
+                    mobileTimerKeepAliveAudio.currentTime = 0;
+                } catch (e) {}
+            }
+            if (mobileTimerMediaSessionOwned && 'mediaSession' in navigator) {
+                try {
+                    navigator.mediaSession.playbackState = 'none';
+                } catch (e) {}
+                mobileTimerMediaSessionOwned = false;
+            }
+            return;
+        }
+
+        try {
+            if (!mobileTimerKeepAliveAudio) {
+                mobileTimerKeepAliveAudio = new Audio(createSilentWavBlobUrl());
+                mobileTimerKeepAliveAudio.loop = true;
+                mobileTimerKeepAliveAudio.volume = 0.01; // Nicht muted, damit Android den Hintergrund-Audiofokus hält
+                mobileTimerKeepAliveAudio.preload = 'auto';
+            }
+            if (mobileTimerKeepAliveAudio.paused) {
+                mobileTimerKeepAliveAudio.play().catch(() => {});
+            }
+            const hasActiveVideo = Array.from(document.querySelectorAll('video')).some(v => !v.paused && !v.ended);
+            if (!hasActiveVideo && 'mediaSession' in navigator && typeof MediaMetadata === 'function') {
+                const label = runningTimers.length === 1
+                    ? `Timer aktiv: ${runningTimers[0].name}`
+                    : `${runningTimers.length} Timer aktiv`;
+                navigator.mediaSession.metadata = new MediaMetadata({
+                    title: label,
+                    artist: 'Clavis Explorer',
+                    artwork: [
+                        { src: './android-chrome-192x192.png', sizes: '192x192', type: 'image/png' }
+                    ]
+                });
+                navigator.mediaSession.playbackState = 'playing';
+                mobileTimerMediaSessionOwned = true;
+            }
+        } catch (e) {}
+    }
+
+    function initAlarmNotificationMessageListener() {
+        if (alarmNotificationListenerInitialized) return;
+        alarmNotificationListenerInitialized = true;
+        if ('serviceWorker' in navigator && typeof navigator.serviceWorker.addEventListener === 'function') {
+            navigator.serviceWorker.addEventListener('message', (event) => {
+                const msg = event.data;
+                if (!msg || msg.type !== 'ALARM_NOTIFICATION_CLICK') return;
+                const tag = msg.tag || (msg.data && msg.data.tag) || '';
+                if (tag && activeAlarmDismissCallbacks.has(tag)) {
+                    const cb = activeAlarmDismissCallbacks.get(tag);
+                    activeAlarmDismissCallbacks.delete(tag);
+                    try {
+                        window.focus();
+                    } catch (e) {}
+                    if (typeof cb === 'function') {
+                        cb();
+                    }
+                }
+            });
+        }
+    }
+
+    function showAlarmSystemNotification(title, body, tag, onClickCallback) {
+        initAlarmNotificationMessageListener();
+        const safeTag = tag || `clavis-alarm-${Date.now()}`;
+        const handle = { tag: safeTag, windowNotification: null };
+
+        if (typeof onClickCallback === 'function') {
+            activeAlarmDismissCallbacks.set(safeTag, onClickCallback);
+        }
+
+        if (!('Notification' in window) || Notification.permission !== 'granted') {
+            return handle;
+        }
+
+        const createFallbackWindowNotification = () => {
+            try {
+                const notif = new Notification(title, {
+                    body,
+                    icon: './android-chrome-192x192.png',
+                    tag: safeTag,
+                    requireInteraction: true
+                });
+                notif.onclick = () => {
+                    try { window.focus(); } catch (e) {}
+                    const cb = activeAlarmDismissCallbacks.get(safeTag);
+                    activeAlarmDismissCallbacks.delete(safeTag);
+                    if (typeof cb === 'function') cb();
+                };
+                handle.windowNotification = notif;
+            } catch (e) {
+                console.warn('System-Notification konnte nicht erstellt werden:', e);
+            }
+        };
+
+        if ('serviceWorker' in navigator && typeof navigator.serviceWorker.getRegistration === 'function') {
+            navigator.serviceWorker.getRegistration()
+                .then((registration) => {
+                    if (registration && typeof registration.showNotification === 'function') {
+                        return registration.showNotification(title, {
+                            body,
+                            icon: './android-chrome-192x192.png',
+                            badge: './favicon-32x32.png',
+                            tag: safeTag,
+                            renotify: true,
+                            requireInteraction: true,
+                            vibrate: [300, 150, 300, 150, 450],
+                            silent: false,
+                            data: { tag: safeTag }
+                        });
+                    }
+                    createFallbackWindowNotification();
+                    return undefined;
+                })
+                .catch(() => {
+                    createFallbackWindowNotification();
+                });
+        } else {
+            createFallbackWindowNotification();
+        }
+
+        return handle;
+    }
+
+    function closeAlarmSystemNotification(handle) {
+        if (!handle) return;
+        if (handle.tag) {
+            activeAlarmDismissCallbacks.delete(handle.tag);
+        }
+        if (handle.windowNotification) {
+            try { handle.windowNotification.close(); } catch (e) {}
+            handle.windowNotification = null;
+        }
+        if (handle.tag && 'serviceWorker' in navigator && typeof navigator.serviceWorker.getRegistration === 'function') {
+            navigator.serviceWorker.getRegistration()
+                .then((registration) => {
+                    if (registration && typeof registration.getNotifications === 'function') {
+                        return registration.getNotifications({ tag: handle.tag }).then((list) => {
+                            list.forEach((n) => {
+                                try { n.close(); } catch (e) {}
+                            });
+                        });
+                    }
+                    return undefined;
+                })
+                .catch(() => {});
+        }
+    }
+
+    function getOrCreatePooledAlarmAudio(filename) {
+        if (!alarmAudioPool[filename]) {
+            const audio = new Audio(filename);
+            audio.preload = 'auto';
+            alarmAudioPool[filename] = {
+                audio,
+                unlocked: false,
+                isPlaying: false
+            };
+        }
+        return alarmAudioPool[filename];
+    }
+
+    function unlockAlarmAudioPool() {
+        ['Alarmton1.mp3', 'Alarmton2.mp3'].forEach((filename) => {
+            try {
+                const entry = getOrCreatePooledAlarmAudio(filename);
+                if (entry.unlocked || entry.isPlaying) return;
+                const el = entry.audio;
+                el.muted = true;
+                el.volume = 0;
+                const playPromise = el.play();
+                if (playPromise && typeof playPromise.then === 'function') {
+                    playPromise.then(() => {
+                        if (!entry.isPlaying) {
+                            el.pause();
+                            try { el.currentTime = 0; } catch (e) {}
+                        }
+                        el.muted = false;
+                        el.volume = 1;
+                        entry.unlocked = true;
+                    }).catch(() => {
+                        el.muted = false;
+                        el.volume = 1;
+                    });
+                } else {
+                    if (!entry.isPlaying) {
+                        el.pause();
+                        try { el.currentTime = 0; } catch (e) {}
+                    }
+                    el.muted = false;
+                    el.volume = 1;
+                    entry.unlocked = true;
+                }
+            } catch (e) {}
+        });
+
+        try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (AudioCtx) {
+                if (!alarmFallbackAudioCtx) {
+                    alarmFallbackAudioCtx = new AudioCtx();
+                }
+                if (alarmFallbackAudioCtx.state === 'suspended') {
+                    alarmFallbackAudioCtx.resume().catch(() => {});
+                }
+            }
+        } catch (e) {}
+    }
+
+    function playWebAudioFallbackBeep() {
+        try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+            if (!alarmFallbackAudioCtx) {
+                alarmFallbackAudioCtx = new AudioCtx();
+            }
+            const ctx = alarmFallbackAudioCtx;
+            const startBeep = () => {
+                const now = ctx.currentTime;
+                [0, 0.28, 0.56].forEach((offset) => {
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = 'sine';
+                    osc.frequency.setValueAtTime(880, now + offset);
+                    gain.gain.setValueAtTime(0.001, now + offset);
+                    gain.gain.exponentialRampToValueAtTime(0.28, now + offset + 0.02);
+                    gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.22);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start(now + offset);
+                    osc.stop(now + offset + 0.24);
+                });
+            };
+            if (ctx.state === 'suspended') {
+                ctx.resume().then(startBeep).catch(() => {});
+            } else {
+                startBeep();
+            }
+        } catch (e) {}
+    }
+
+    function playAlarmAudioFile(filename) {
+        try {
+            const entry = getOrCreatePooledAlarmAudio(filename);
+            const usePooled = !entry.isPlaying;
+            const audioEl = usePooled ? entry.audio : new Audio(filename);
+            audioEl.loop = false;
+            audioEl.muted = false;
+            audioEl.volume = 1;
+            try { audioEl.currentTime = 0; } catch (e) {}
+
+            let released = false;
+            const release = () => {
+                if (released) return;
+                released = true;
+                if (usePooled) {
+                    entry.isPlaying = false;
+                }
+            };
+
+            if (usePooled) {
+                entry.isPlaying = true;
+            }
+            audioEl.onended = release;
+            audioEl.onerror = release;
+
+            const playPromise = audioEl.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch((err) => {
+                    console.error(`Fehler beim Abspielen von ${filename}:`, err);
+                    release();
+                    playWebAudioFallbackBeep();
+                });
+            }
+
+            return { audio: audioEl, release };
+        } catch (e) {
+            console.error(`Konnte ${filename} nicht laden:`, e);
+            playWebAudioFallbackBeep();
+            return null;
+        }
+    }
+
+    function stopAlarmAudioInstance(handle) {
+        if (!handle) return;
+        try {
+            if (handle.audio) {
+                handle.audio.onended = null;
+                handle.audio.onerror = null;
+                handle.audio.pause();
+                handle.audio.currentTime = 0;
+            }
+        } catch (e) {}
+        if (typeof handle.release === 'function') {
+            handle.release();
+        }
+    }
+
+    function syncAllRunningTimers() {
+        document.querySelectorAll('.widget[data-widget-type="timer-stopwatch"]').forEach(w => {
+            if (w.timerStopwatchState && typeof w.timerStopwatchState.syncNow === 'function') {
+                w.timerStopwatchState.syncNow();
+            }
+        });
+    }
+
+    // --- NEU: TIMER / STOPPUHR-WIDGET MIT ALARMTON1.MP3 & WEGKLICKBARER BENACHRICHTIGUNG ---
 
     function ensureTimerAlarmModalContainer() {
         let container = document.getElementById('ts-alarm-banner-container');
@@ -5989,22 +6414,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const nowStr = new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         const durationStr = formatTimerDuration(item.initialMs, false);
 
-        // 1. System-Desktop-Benachrichtigung (mit requireInteraction: true, damit sie stehen bleibt, bis man klickt)
-        let systemNotification = null;
-        if ('Notification' in window) {
-            if (Notification.permission === 'granted') {
-                try {
-                    systemNotification = new Notification(`⏰ Timer abgelaufen: ${item.name}`, {
-                        body: `Dauer: ${durationStr} • Abgelaufen um ${nowStr} Uhr.\nKlicken zum Bestätigen.`,
-                        requireInteraction: true
-                    });
-                } catch (e) {
-                    console.warn('System-Notification konnte nicht erstellt werden:', e);
-                }
-            }
-        }
-
-        // 2. Unübersehbare, dauerhaft sichtbare Benachrichtigungs-Box im Clavis Explorer (muss aktiv weggeklickt werden)
+        // 1. Benachrichtigungs-Box im Clavis Explorer & System-Benachrichtigung über Service Worker (Android & Desktop)
         const container = ensureTimerAlarmModalContainer();
         // Falls für denselben Timer schon ein Banner existiert, vorher entfernen
         const existing = container.querySelector(`[data-alarm-item-id="${item.id}"]`);
@@ -6026,10 +6436,14 @@ document.addEventListener('DOMContentLoaded', () => {
             </div>
         `;
 
+        let systemNotificationHandle = null;
+        let dismissed = false;
         const dismissAll = () => {
-            if (systemNotification) {
-                try { systemNotification.close(); } catch (e) {}
-                systemNotification = null;
+            if (dismissed) return;
+            dismissed = true;
+            if (systemNotificationHandle) {
+                closeAlarmSystemNotification(systemNotificationHandle);
+                systemNotificationHandle = null;
             }
             if (banner && banner.parentNode) {
                 banner.remove();
@@ -6040,12 +6454,12 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         };
 
-        if (systemNotification) {
-            systemNotification.onclick = () => {
-                window.focus();
-                dismissAll();
-            };
-        }
+        systemNotificationHandle = showAlarmSystemNotification(
+            `⏰ Timer abgelaufen: ${item.name}`,
+            `Dauer: ${durationStr} • Abgelaufen um ${nowStr} Uhr.\nAntippen zum Bestätigen.`,
+            `clavis-timer-${item.id}`,
+            dismissAll
+        );
 
         const dismissBtn = banner.querySelector('.ts-alarm-banner-dismiss-btn');
         if (dismissBtn) {
@@ -6114,7 +6528,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     currentMs,
                     running: false,
                     alarmRinging: false,
-                    lastTickAt: null,
+                    endAt: null,
+                    startedAt: null,
                     audioObj: null,
                     dismissBannerFn: null
                 });
@@ -6124,10 +6539,7 @@ document.addEventListener('DOMContentLoaded', () => {
         function stopItemAudioAndBanner(item) {
             item.alarmRinging = false;
             if (item.audioObj) {
-                try {
-                    item.audioObj.pause();
-                    item.audioObj.currentTime = 0;
-                } catch (e) {}
+                stopAlarmAudioInstance(item.audioObj);
                 item.audioObj = null;
             }
             if (typeof item.dismissBannerFn === 'function') {
@@ -6138,24 +6550,17 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         function playAlarmSoundForItem(item) {
-            try {
-                if (item.audioObj) {
-                    item.audioObj.pause();
-                    item.audioObj.currentTime = 0;
-                }
-                const sound = new Audio('Alarmton1.mp3');
-                sound.loop = false;
-                item.audioObj = sound;
-                sound.play().catch(err => {
-                    console.error('Fehler beim Abspielen von Alarmton1.mp3:', err);
-                });
-            } catch (e) {
-                console.error('Konnte Alarmton1.mp3 nicht laden:', e);
+            if (item.audioObj) {
+                stopAlarmAudioInstance(item.audioObj);
+                item.audioObj = null;
             }
+            item.audioObj = playAlarmAudioFile('Alarmton1.mp3');
         }
 
         function triggerTimerFinished(item) {
             item.running = false;
+            item.endAt = null;
+            item.startedAt = null;
             item.currentMs = 0;
             item.alarmRinging = true;
             playAlarmSoundForItem(item);
@@ -6164,10 +6569,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 item.dismissBannerFn = null;
                 item.alarmRinging = false;
                 if (item.audioObj) {
-                    try {
-                        item.audioObj.pause();
-                        item.audioObj.currentTime = 0;
-                    } catch (e) {}
+                    stopAlarmAudioInstance(item.audioObj);
                     item.audioObj = null;
                 }
                 if (item.currentMs === 0) {
@@ -6183,39 +6585,48 @@ document.addEventListener('DOMContentLoaded', () => {
             saveState();
         }
 
+        function syncRunningItems() {
+            const nowMs = Date.now();
+            let needsFullRender = false;
+            let hasRunning = false;
+
+            state.items.forEach(item => {
+                if (!item.running) return;
+                hasRunning = true;
+
+                if (item.kind === 'timer') {
+                    if (typeof item.endAt !== 'number') {
+                        item.endAt = nowMs + item.currentMs;
+                    }
+                    item.currentMs = Math.max(0, item.endAt - nowMs);
+                    if (item.currentMs <= 0) {
+                        triggerTimerFinished(item);
+                        needsFullRender = true;
+                    }
+                } else {
+                    if (typeof item.startedAt !== 'number') {
+                        item.startedAt = nowMs - item.currentMs;
+                    }
+                    item.currentMs = Math.max(0, nowMs - item.startedAt);
+                }
+            });
+
+            if (needsFullRender) {
+                ensureGlobalTicker();
+            } else if (hasRunning) {
+                updateRunningReadouts();
+            }
+        }
+
         function ensureGlobalTicker() {
             const anyRunning = state.items.some(it => it.running);
             if (anyRunning && !state.tickIntervalId) {
-                state.tickIntervalId = setInterval(() => {
-                    const now = performance.now();
-                    let needsFullRender = false;
-
-                    state.items.forEach(item => {
-                        if (!item.running) return;
-                        const delta = Math.max(0, now - (item.lastTickAt || now));
-                        item.lastTickAt = now;
-
-                        if (item.kind === 'timer') {
-                            item.currentMs = Math.max(0, item.currentMs - delta);
-                            if (item.currentMs <= 0) {
-                                triggerTimerFinished(item);
-                                needsFullRender = true;
-                            }
-                        } else {
-                            item.currentMs += delta;
-                        }
-                    });
-
-                    if (needsFullRender) {
-                        ensureGlobalTicker();
-                    } else {
-                        updateRunningReadouts();
-                    }
-                }, 100);
+                state.tickIntervalId = setInterval(syncRunningItems, 100);
             } else if (!anyRunning && state.tickIntervalId) {
                 clearInterval(state.tickIntervalId);
                 state.tickIntervalId = null;
             }
+            syncMobileTimerKeepAlive();
         }
 
         function updateRunningReadouts() {
@@ -6328,7 +6739,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         e.stopPropagation();
                         if (item.running || item.alarmRinging) {
                             item.running = false;
-                            item.lastTickAt = null;
+                            item.endAt = null;
+                            item.startedAt = null;
                             stopItemAudioAndBanner(item);
                             ensureGlobalTicker();
                             li.classList.remove('is-running', 'alarm-ringing');
@@ -6406,18 +6818,30 @@ document.addEventListener('DOMContentLoaded', () => {
                             saveState();
                             return;
                         }
+                        const nowMs = Date.now();
                         if (item.running) {
+                            if (item.kind === 'timer' && typeof item.endAt === 'number') {
+                                item.currentMs = Math.max(0, item.endAt - nowMs);
+                            } else if (item.kind !== 'timer' && typeof item.startedAt === 'number') {
+                                item.currentMs = Math.max(0, nowMs - item.startedAt);
+                            }
                             item.running = false;
-                            item.lastTickAt = null;
+                            item.endAt = null;
+                            item.startedAt = null;
                         } else {
+                            unlockAlarmAudioPool();
                             if (item.kind === 'timer') {
                                 requestDesktopNotificationPermissionIfNeeded();
                                 if (item.currentMs <= 0) {
                                     item.currentMs = item.initialMs;
                                 }
+                                item.endAt = nowMs + item.currentMs;
+                                item.startedAt = null;
+                            } else {
+                                item.startedAt = nowMs - item.currentMs;
+                                item.endAt = null;
                             }
                             item.running = true;
-                            item.lastTickAt = performance.now();
                         }
                         ensureGlobalTicker();
                         renderList();
@@ -6430,7 +6854,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (stopBtn) {
                     stopBtn.addEventListener('click', () => {
                         item.running = false;
-                        item.lastTickAt = null;
+                        item.endAt = null;
+                        item.startedAt = null;
                         stopItemAudioAndBanner(item);
                         item.currentMs = item.kind === 'timer' ? item.initialMs : 0;
                         ensureGlobalTicker();
@@ -6444,6 +6869,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (deleteBtn) {
                     deleteBtn.addEventListener('click', () => {
                         item.running = false;
+                        item.endAt = null;
+                        item.startedAt = null;
                         stopItemAudioAndBanner(item);
                         state.items = state.items.filter(x => x.id !== item.id);
                         ensureGlobalTicker();
@@ -6463,6 +6890,7 @@ document.addEventListener('DOMContentLoaded', () => {
         function addEntry(forcedKind) {
             const kind = forcedKind || state.mode;
             if (kind === 'timer') {
+                unlockAlarmAudioPool();
                 requestDesktopNotificationPermissionIfNeeded();
                 const h = Math.max(0, parseInt(inputH ? inputH.value : '0', 10) || 0);
                 const m = Math.max(0, parseInt(inputM ? inputM.value : '0', 10) || 0);
@@ -6481,7 +6909,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     currentMs: totalMs,
                     running: false,
                     alarmRinging: false,
-                    lastTickAt: null,
+                    endAt: null,
+                    startedAt: null,
                     audioObj: null,
                     dismissBannerFn: null
                 });
@@ -6495,7 +6924,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     currentMs: 0,
                     running: false,
                     alarmRinging: false,
-                    lastTickAt: null,
+                    endAt: null,
+                    startedAt: null,
                     audioObj: null,
                     dismissBannerFn: null
                 });
@@ -6530,15 +6960,16 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         state.addEntry = addEntry;
+        state.syncNow = syncRunningItems;
         state.testAlarmSound = () => {
-            try {
-                const testAudio = new Audio('Alarmton1.mp3');
-                testAudio.play().catch(err => console.error('Fehler beim Testen von Alarmton1.mp3:', err));
-            } catch (e) {}
+            unlockAlarmAudioPool();
+            playAlarmAudioFile('Alarmton1.mp3');
         };
         state.clearAll = () => {
             state.items.forEach(item => {
                 item.running = false;
+                item.endAt = null;
+                item.startedAt = null;
                 stopItemAudioAndBanner(item);
             });
             state.items = [];
@@ -6552,7 +6983,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 clearInterval(state.tickIntervalId);
                 state.tickIntervalId = null;
             }
-            state.items.forEach(item => stopItemAudioAndBanner(item));
+            state.items.forEach(item => {
+                item.running = false;
+                item.endAt = null;
+                item.startedAt = null;
+                stopItemAudioAndBanner(item);
+            });
+            syncMobileTimerKeepAlive();
         };
         state.getSerializableState = () => ({
             mode: state.mode,
@@ -10823,12 +11260,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     delete item.dataset.alarmTriggered;
                 }
 
-                // Frage nach Erlaubnis, falls noch nicht geschehen.
-                if (Notification.permission === 'default') {
-                    Notification.requestPermission().then(permission => {
-                        console.log(`Benachrichtigungs-Status: ${permission}`);
-                    });
-                }
+                // Alarmton für Mobilgeräte entsperren & ggf. Benachrichtigungs-Erlaubnis anfragen
+                unlockAlarmAudioPool();
+                requestDesktopNotificationPermissionIfNeeded();
                 markAsDirty();
                 saveState();
             }
@@ -11259,6 +11693,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (dateInp && dateInp.value) ev.date = dateInp.value;
                 if (timeInp && timeInp.value) ev.time = timeInp.value;
                 ev.alarmTriggered = false;
+                unlockAlarmAudioPool();
                 requestDesktopNotificationPermissionIfNeeded();
                 if (state.view === 'list') renderAllAppointmentsList();
                 if (state.view === 'add') renderDayAppointmentsInAddPanel();
@@ -11340,6 +11775,7 @@ document.addEventListener('DOMContentLoaded', () => {
             addTitleInput.value = '';
             addTitleInput.focus();
 
+            unlockAlarmAudioPool();
             requestDesktopNotificationPermissionIfNeeded();
             updateBellCounter();
             renderDayAppointmentsInAddPanel();
@@ -12063,33 +12499,20 @@ document.addEventListener('DOMContentLoaded', () => {
         markAsDirty();
         saveState();
 
-        let alarmSound = null;
+        let alarmSoundHandle = null;
         let soundLoopInterval = null;
         const playOnce = () => {
-            try {
-                if (alarmSound) {
-                    alarmSound.pause();
-                    alarmSound.currentTime = 0;
-                }
-                alarmSound = new Audio('Alarmton2.mp3');
-                alarmSound.play().catch(e => console.error('Fehler beim Abspielen von Alarmton2.mp3:', e));
-            } catch (e) {}
+            if (alarmSoundHandle) {
+                stopAlarmAudioInstance(alarmSoundHandle);
+                alarmSoundHandle = null;
+            }
+            alarmSoundHandle = playAlarmAudioFile('Alarmton2.mp3');
         };
         playOnce();
         soundLoopInterval = setInterval(playOnce, 3500);
 
         const dateFormatted = formatGermanDateShort(appt.date);
         const scheduleInfo = `Termin am <strong>${escapeHtmlForFinder(dateFormatted)}</strong> um <strong>${escapeHtmlForFinder(appt.time)} Uhr</strong>`;
-
-        let systemNotification = null;
-        if ('Notification' in window && Notification.permission === 'granted') {
-            try {
-                systemNotification = new Notification(`📅 Termin fällig: ${appt.title}`, {
-                    body: `${dateFormatted} um ${appt.time} Uhr`,
-                    requireInteraction: true
-                });
-            } catch (e) {}
-        }
 
         const container = ensureTimerAlarmModalContainer();
         const banner = document.createElement('div');
@@ -12106,21 +12529,22 @@ document.addEventListener('DOMContentLoaded', () => {
             </div>
         `;
 
+        let systemNotificationHandle = null;
+        let dismissed = false;
         const dismissCalBanner = () => {
+            if (dismissed) return;
+            dismissed = true;
             if (soundLoopInterval) {
                 clearInterval(soundLoopInterval);
                 soundLoopInterval = null;
             }
-            if (alarmSound) {
-                try {
-                    alarmSound.pause();
-                    alarmSound.currentTime = 0;
-                } catch (e) {}
-                alarmSound = null;
+            if (alarmSoundHandle) {
+                stopAlarmAudioInstance(alarmSoundHandle);
+                alarmSoundHandle = null;
             }
-            if (systemNotification) {
-                try { systemNotification.close(); } catch (e) {}
-                systemNotification = null;
+            if (systemNotificationHandle) {
+                closeAlarmSystemNotification(systemNotificationHandle);
+                systemNotificationHandle = null;
             }
             if (banner && banner.parentNode) {
                 banner.remove();
@@ -12128,12 +12552,12 @@ document.addEventListener('DOMContentLoaded', () => {
             updateTitleBlinkState();
         };
 
-        if (systemNotification) {
-            systemNotification.onclick = () => {
-                window.focus();
-                dismissCalBanner();
-            };
-        }
+        systemNotificationHandle = showAlarmSystemNotification(
+            `📅 Termin fällig: ${appt.title}`,
+            `${dateFormatted} um ${appt.time} Uhr`,
+            `clavis-cal-${appt.id || Date.now()}`,
+            dismissCalBanner
+        );
 
         const dismissBtn = banner.querySelector('.ts-alarm-banner-dismiss-btn');
         if (dismissBtn) {
@@ -12169,6 +12593,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // --- NEU: TODO ALARM FUNKTIONALITÄT ---
     function setupTodoAlarms() {
+        initAlarmNotificationMessageListener();
+        // Entsperre die Alarmtöne beim allerersten Tippen/Klicken automatisch für mobile Browser
+        document.addEventListener('pointerdown', () => {
+            unlockAlarmAudioPool();
+        }, { once: true, passive: true });
+
         // Prüfe alle 15 Sekunden, ob Aufgaben oder Kalender-Termine fällig sind.
         setInterval(() => {
             checkDueTodos();
@@ -12217,14 +12647,8 @@ document.addEventListener('DOMContentLoaded', () => {
         markAsDirty();
         saveState(); // Speichere den neuen Status sofort
 
-        // 2. Spiele den Alarmton ab
-        let alarmSound = null;
-        try {
-            alarmSound = new Audio('Alarmton2.mp3');
-            alarmSound.play().catch(e => console.error("Fehler beim Abspielen des Sounds:", e));
-        } catch (e) {
-            console.error("Konnte Audiodatei nicht laden. Stellen Sie sicher, dass 'Alarmton2.mp3' im Hauptverzeichnis liegt.", e);
-        }
+        // 2. Spiele den Alarmton ab (vorab entsperrter Pool + Fallback)
+        let alarmSoundHandle = playAlarmAudioFile('Alarmton2.mp3');
 
         // Datum lesbar formatieren (TT.MM.JJJJ)
         let dateFormatted = dateVal;
@@ -12236,18 +12660,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ? `Termin: ${dateFormatted} um <strong>${escapeHtmlForFinder(timeVal)} Uhr</strong>`
             : `Fällig jetzt`;
 
-        // 3. System-Desktop-Benachrichtigung (mit requireInteraction: true)
-        let systemNotification = null;
-        if ('Notification' in window && Notification.permission === 'granted') {
-            try {
-                systemNotification = new Notification(`📋 Aufgabe fällig: ${taskText}`, {
-                    body: dateFormatted && timeVal ? `Termin: ${dateFormatted} um ${timeVal} Uhr` : taskText,
-                    requireInteraction: true
-                });
-            } catch (e) {}
-        }
-
-        // 4. Wegklickbare Benachrichtigungs-Box im gleichen Stil wie beim Timer-Widget
+        // 3. Wegklickbare Benachrichtigungs-Box im gleichen Stil wie beim Timer-Widget
         const container = ensureTimerAlarmModalContainer();
         const banner = document.createElement('div');
         banner.className = 'ts-alarm-banner';
@@ -12263,17 +12676,18 @@ document.addEventListener('DOMContentLoaded', () => {
             </div>
         `;
 
+        let systemNotificationHandle = null;
+        let dismissed = false;
         const dismissTodoBanner = () => {
-            if (alarmSound) {
-                try {
-                    alarmSound.pause();
-                    alarmSound.currentTime = 0;
-                } catch (e) {}
-                alarmSound = null;
+            if (dismissed) return;
+            dismissed = true;
+            if (alarmSoundHandle) {
+                stopAlarmAudioInstance(alarmSoundHandle);
+                alarmSoundHandle = null;
             }
-            if (systemNotification) {
-                try { systemNotification.close(); } catch (e) {}
-                systemNotification = null;
+            if (systemNotificationHandle) {
+                closeAlarmSystemNotification(systemNotificationHandle);
+                systemNotificationHandle = null;
             }
             if (banner && banner.parentNode) {
                 banner.remove();
@@ -12281,12 +12695,14 @@ document.addEventListener('DOMContentLoaded', () => {
             updateTitleBlinkState();
         };
 
-        if (systemNotification) {
-            systemNotification.onclick = () => {
-                window.focus();
-                dismissTodoBanner();
-            };
-        }
+        // 4. System-Benachrichtigung (Android- & Desktop-kompatibel über Service Worker mit Fallback)
+        const todoTag = `clavis-todo-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        systemNotificationHandle = showAlarmSystemNotification(
+            `📋 Aufgabe fällig: ${taskText}`,
+            dateFormatted && timeVal ? `Termin: ${dateFormatted} um ${timeVal} Uhr` : taskText,
+            todoTag,
+            dismissTodoBanner
+        );
 
         const dismissBtn = banner.querySelector('.ts-alarm-banner-dismiss-btn');
         if (dismissBtn) {
@@ -13210,6 +13626,8 @@ document.addEventListener('DOMContentLoaded', () => {
             document.body.classList.toggle('tab-is-hidden', document.hidden);
             if (!document.hidden) {
                 checkDueCalendarEvents();
+                checkDueTodos();
+                syncAllRunningTimers();
             }
         });
 
