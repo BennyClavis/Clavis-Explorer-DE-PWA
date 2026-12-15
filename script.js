@@ -113,6 +113,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // NEU: Initialisiert Service Worker und PWA-Installationsdialog
     let deferredPwaInstallPrompt = null;
     setupPwaSupport();
+    // NEU: Initialisiert das Update-News-System (Changelog) VOR loadState()
+    setupUpdateNews();
 
     // KORREKTUR: Passt das Layout an den fixierten Header und die Fensterbreite (dynamische Widget-Spaltenanzahl) an.
     // Die erste Anpassung erfolgt bei 'load', um sicherzustellen, dass alle Inhalte (z.B. Bilder im Header) geladen sind und die Höhenmessung korrekt ist.
@@ -14230,6 +14232,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const showPwaUpdateBanner = (worker) => {
             if (!worker || !updateBanner) return;
+            const updateNewsBanner = document.getElementById('update-news-banner');
+            if (updateNewsBanner) {
+                updateNewsBanner.hidden = true;
+            }
             waitingServiceWorker = worker;
             updateBanner.hidden = false;
         };
@@ -14334,6 +14340,245 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (error) {
             console.warn('PWA-Installationsdialog fehlgeschlagen:', error);
+        }
+    }
+
+    // --- NEU: Update-News-System (Changelog-Modal, Badge, Menüpunkt & Banner) ---
+    function setupUpdateNews() {
+        const LAST_SEEN_KEY = 'clavisLastSeenUpdateNewsId';
+        const entries = Array.isArray(window.CLAVIS_UPDATE_NEWS) ? window.CLAVIS_UPDATE_NEWS : [];
+        const latestEntry = entries.length > 0 ? entries[0] : null;
+        const latestId = latestEntry && typeof latestEntry.id === 'string' ? latestEntry.id : '';
+
+        const mainMenuBtn = document.getElementById('main-menu-btn');
+        const mainMenuPanel = document.getElementById('main-menu-panel');
+        const menuLink = document.getElementById('menu-update-news-link');
+        const menuBadge = document.getElementById('menu-update-news-badge');
+        const newsBanner = document.getElementById('update-news-banner');
+        const newsBannerText = document.getElementById('update-news-banner-text');
+        const newsBannerOpenBtn = document.getElementById('update-news-banner-open-btn');
+        const newsBannerDismissBtn = document.getElementById('update-news-banner-dismiss-btn');
+        const pwaUpdateBanner = document.getElementById('pwa-update-banner');
+        const modal = document.getElementById('update-news-modal');
+        const modalBody = document.getElementById('update-news-modal-body');
+        const modalCloseBtn = document.getElementById('update-news-modal-close-btn');
+        const modalOkBtn = document.getElementById('update-news-modal-ok-btn');
+
+        const formatUpdateNewsDate = (dateStr) => {
+            if (typeof dateStr !== 'string' || !dateStr.trim()) {
+                return '';
+            }
+            const match = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+            if (!match) {
+                return dateStr;
+            }
+            const dateObj = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+            if (Number.isNaN(dateObj.getTime())) {
+                return dateStr;
+            }
+            try {
+                return new Intl.DateTimeFormat('de-DE', {
+                    day: 'numeric',
+                    month: 'long',
+                    year: 'numeric'
+                }).format(dateObj);
+            } catch (e) {
+                return dateStr;
+            }
+        };
+
+        const renderUpdateNewsEntries = () => {
+            if (!modalBody) return;
+            modalBody.textContent = '';
+
+            if (entries.length === 0) {
+                const emptyEl = document.createElement('p');
+                emptyEl.className = 'update-news-empty';
+                emptyEl.textContent = 'Aktuell sind keine Update News vorhanden.';
+                modalBody.appendChild(emptyEl);
+                return;
+            }
+
+            entries.forEach((entry, index) => {
+                if (!entry || typeof entry !== 'object') return;
+
+                const article = document.createElement('article');
+                article.className = index === 0 ? 'update-news-entry is-latest' : 'update-news-entry';
+
+                const meta = document.createElement('div');
+                meta.className = 'update-news-entry-meta';
+
+                if (entry.version) {
+                    const versionPill = document.createElement('span');
+                    versionPill.className = 'update-news-version-pill';
+                    versionPill.textContent = String(entry.version);
+                    meta.appendChild(versionPill);
+                }
+
+                if (index === 0) {
+                    const latestTag = document.createElement('span');
+                    latestTag.className = 'update-news-latest-tag';
+                    latestTag.textContent = 'Neu';
+                    meta.appendChild(latestTag);
+                }
+
+                if (entry.date) {
+                    const dateSpan = document.createElement('span');
+                    dateSpan.className = 'update-news-entry-date';
+                    dateSpan.textContent = formatUpdateNewsDate(String(entry.date));
+                    meta.appendChild(dateSpan);
+                }
+
+                article.appendChild(meta);
+
+                if (entry.title) {
+                    const titleEl = document.createElement('h3');
+                    titleEl.className = 'update-news-entry-title';
+                    titleEl.textContent = String(entry.title);
+                    article.appendChild(titleEl);
+                }
+
+                if (Array.isArray(entry.items) && entry.items.length > 0) {
+                    const list = document.createElement('ul');
+                    list.className = 'update-news-entry-list';
+                    entry.items.forEach((itemText) => {
+                        const li = document.createElement('li');
+                        li.textContent = String(itemText);
+                        list.appendChild(li);
+                    });
+                    article.appendChild(list);
+                }
+
+                modalBody.appendChild(article);
+            });
+        };
+
+        const clearUnreadIndicators = () => {
+            if (mainMenuBtn) {
+                mainMenuBtn.classList.remove('has-update-news');
+            }
+            if (menuBadge) {
+                menuBadge.hidden = true;
+            }
+            if (newsBanner) {
+                newsBanner.hidden = true;
+            }
+        };
+
+        const markLatestAsSeen = () => {
+            if (latestId) {
+                try {
+                    localStorage.setItem(LAST_SEEN_KEY, latestId);
+                } catch (e) {}
+            }
+            clearUnreadIndicators();
+        };
+
+        const openUpdateNewsModal = () => {
+            if (mainMenuPanel) {
+                mainMenuPanel.style.display = 'none';
+            }
+            renderUpdateNewsEntries();
+            markLatestAsSeen();
+            if (modal) {
+                modal.hidden = false;
+            }
+        };
+
+        const closeUpdateNewsModal = () => {
+            if (modal) {
+                modal.hidden = true;
+            }
+        };
+
+        if (menuLink) {
+            menuLink.addEventListener('click', (event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+                    return;
+                }
+                event.preventDefault();
+                openUpdateNewsModal();
+            });
+        }
+
+        if (newsBannerOpenBtn) {
+            newsBannerOpenBtn.addEventListener('click', () => {
+                openUpdateNewsModal();
+            });
+        }
+
+        if (newsBannerDismissBtn) {
+            newsBannerDismissBtn.addEventListener('click', () => {
+                markLatestAsSeen();
+            });
+        }
+
+        if (modalCloseBtn) {
+            modalCloseBtn.addEventListener('click', () => {
+                closeUpdateNewsModal();
+            });
+        }
+
+        if (modalOkBtn) {
+            modalOkBtn.addEventListener('click', () => {
+                closeUpdateNewsModal();
+            });
+        }
+
+        if (modal) {
+            modal.addEventListener('click', (event) => {
+                if (event.target === modal) {
+                    closeUpdateNewsModal();
+                }
+            });
+        }
+
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && modal && !modal.hidden) {
+                closeUpdateNewsModal();
+            }
+        });
+
+        // Ungelesen-Erkennung (wird bewusst VOR loadState() ausgeführt)
+        if (!latestId) {
+            clearUnreadIndicators();
+            return;
+        }
+
+        let lastSeenId = null;
+        let hasExistingUserData = false;
+        try {
+            lastSeenId = localStorage.getItem(LAST_SEEN_KEY);
+            hasExistingUserData = localStorage.getItem('clavisExplorerData') !== null;
+        } catch (e) {}
+
+        // Ganz neue Nutzer: aktuellen Stand still als gelesen markieren (kein Banner/Badge beim Erstbesuch)
+        if (!lastSeenId && !hasExistingUserData) {
+            try {
+                localStorage.setItem(LAST_SEEN_KEY, latestId);
+            } catch (e) {}
+            clearUnreadIndicators();
+            return;
+        }
+
+        // Bestandsnutzer mit neuer/ungelesener Update-News-ID
+        if (lastSeenId !== latestId) {
+            if (mainMenuBtn) {
+                mainMenuBtn.classList.add('has-update-news');
+            }
+            if (menuBadge) {
+                menuBadge.hidden = false;
+            }
+            if (newsBannerText && latestEntry) {
+                const versionPart = latestEntry.version ? ` (${latestEntry.version})` : '';
+                const titlePart = latestEntry.title ? `: ${latestEntry.title}` : '';
+                newsBannerText.textContent = `Neu im Clavis Explorer${versionPart}${titlePart}`;
+            }
+            if (newsBanner && (!pwaUpdateBanner || pwaUpdateBanner.hidden)) {
+                newsBanner.hidden = false;
+            }
+        } else {
+            clearUnreadIndicators();
         }
     }
 });
