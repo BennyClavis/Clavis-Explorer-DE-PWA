@@ -28,8 +28,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const originalDocumentTitle = document.title || 'Clavis Explorer';
     const MOBILE_TIMER_BG_STORAGE_KEY = 'clavisTimerMobileBgEnabled';
     const activeAlarmDismissCallbacks = new Map();
-    const alarmAudioPool = {};
-    let alarmFallbackAudioCtx = null;
+    const alarmAudioManager = createAlarmAudioManager();
     let alarmNotificationListenerInitialized = false;
     let mobileTimerKeepAliveAudio = null;
     let mobileTimerKeepAliveUrl = null;
@@ -5967,6 +5966,13 @@ document.addEventListener('DOMContentLoaded', () => {
         return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(navigator.userAgent || '');
     }
 
+    function isAppleMobileDevice() {
+        const ua = navigator.userAgent || '';
+        const isIOSUA = /iPhone|iPad|iPod/i.test(ua);
+        const isIPadOSDesktopUA = navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
+        return isIOSUA || isIPadOSDesktopUA;
+    }
+
     function isMobileTimerBgEnabled() {
         try {
             const stored = localStorage.getItem(MOBILE_TIMER_BG_STORAGE_KEY);
@@ -6029,21 +6035,32 @@ document.addEventListener('DOMContentLoaded', () => {
         return mobileTimerKeepAliveUrl;
     }
 
+    function stopMobileTimerKeepAlive() {
+        if (mobileTimerKeepAliveAudio) {
+            try {
+                mobileTimerKeepAliveAudio.pause();
+                mobileTimerKeepAliveAudio.currentTime = 0;
+            } catch (e) {}
+        }
+        if (mobileTimerMediaSessionOwned && 'mediaSession' in navigator) {
+            try {
+                navigator.mediaSession.metadata = null;
+                const hasActiveVideo = Array.from(document.querySelectorAll('video')).some(v => !v.paused && !v.ended);
+                const hasActiveHtmlAlarm = alarmAudioManager && typeof alarmAudioManager.isAnyHtmlAudioPlaying === 'function'
+                    ? alarmAudioManager.isAnyHtmlAudioPlaying()
+                    : false;
+                if (!hasActiveVideo && !hasActiveHtmlAlarm) {
+                    navigator.mediaSession.playbackState = 'none';
+                }
+            } catch (e) {}
+            mobileTimerMediaSessionOwned = false;
+        }
+    }
+
     function syncMobileTimerKeepAlive() {
         // Auf Desktop-PCs niemals aktivieren, um Mediensteuerung / Tab-Symbole nicht zu beeinflussen
         if (!isMobileTouchDevice() || !isMobileTimerBgEnabled()) {
-            if (mobileTimerKeepAliveAudio) {
-                try {
-                    mobileTimerKeepAliveAudio.pause();
-                    mobileTimerKeepAliveAudio.currentTime = 0;
-                } catch (e) {}
-            }
-            if (mobileTimerMediaSessionOwned && 'mediaSession' in navigator) {
-                try {
-                    navigator.mediaSession.playbackState = 'none';
-                } catch (e) {}
-                mobileTimerMediaSessionOwned = false;
-            }
+            stopMobileTimerKeepAlive();
             return;
         }
 
@@ -6059,18 +6076,13 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         if (runningTimers.length === 0) {
-            if (mobileTimerKeepAliveAudio) {
-                try {
-                    mobileTimerKeepAliveAudio.pause();
-                    mobileTimerKeepAliveAudio.currentTime = 0;
-                } catch (e) {}
-            }
-            if (mobileTimerMediaSessionOwned && 'mediaSession' in navigator) {
-                try {
-                    navigator.mediaSession.playbackState = 'none';
-                } catch (e) {}
-                mobileTimerMediaSessionOwned = false;
-            }
+            stopMobileTimerKeepAlive();
+            return;
+        }
+
+        // Unter iOS/iPadOS nicht in ein laufendes HTML5-Alarm-<audio> hineinstarten
+        // (Wiederaufnahme erfolgt automatisch über handleHtmlAlarmIdle)
+        if (isAppleMobileDevice() && alarmAudioManager && alarmAudioManager.isAnyHtmlAudioPlaying()) {
             return;
         }
 
@@ -6211,76 +6223,283 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function getOrCreatePooledAlarmAudio(filename) {
-        if (!alarmAudioPool[filename]) {
-            const audio = new Audio(filename);
-            audio.preload = 'auto';
-            alarmAudioPool[filename] = {
-                audio,
-                unlocked: false,
-                isPlaying: false
-            };
-        }
-        return alarmAudioPool[filename];
-    }
+    function createAlarmAudioManager() {
+        const KNOWN_ALARM_FILES = ['Alarmton1.mp3', 'Alarmton2.mp3'];
+        const MAX_DEFERRED_HTML_QUEUE = 6;
+        const pool = {};
+        const activeHtmlAudios = new Set();
+        const decodedBuffers = new Map();
+        const decodePromises = new Map();
+        const deferredHtmlPlaybacks = [];
+        let audioCtx = null;
 
-    function unlockAlarmAudioPool() {
-        ['Alarmton1.mp3', 'Alarmton2.mp3'].forEach((filename) => {
-            try {
-                const entry = getOrCreatePooledAlarmAudio(filename);
-                if (entry.unlocked || entry.isPlaying) return;
-                const el = entry.audio;
-                el.muted = true;
-                el.volume = 0;
-                const playPromise = el.play();
-                if (playPromise && typeof playPromise.then === 'function') {
-                    playPromise.then(() => {
-                        if (!entry.isPlaying) {
-                            el.pause();
-                            try { el.currentTime = 0; } catch (e) {}
-                        }
-                        el.muted = false;
-                        el.volume = 1;
-                        entry.unlocked = true;
-                    }).catch(() => {
-                        el.muted = false;
-                        el.volume = 1;
-                    });
-                } else {
-                    if (!entry.isPlaying) {
-                        el.pause();
-                        try { el.currentTime = 0; } catch (e) {}
+        function getOrCreatePoolEntry(src) {
+            if (!pool[src]) {
+                const audio = new Audio(src);
+                audio.preload = 'auto';
+                pool[src] = {
+                    audio,
+                    unlocked: false,
+                    isPlaying: false,
+                    unlocking: false
+                };
+            }
+            return pool[src];
+        }
+
+        function decodeArrayBuffer(ctx, arrayBuffer) {
+            return new Promise((resolve, reject) => {
+                let settled = false;
+                const done = (buf) => {
+                    if (!settled) {
+                        settled = true;
+                        resolve(buf);
                     }
-                    el.muted = false;
-                    el.volume = 1;
-                    entry.unlocked = true;
+                };
+                const fail = (err) => {
+                    if (!settled) {
+                        settled = true;
+                        reject(err);
+                    }
+                };
+                try {
+                    const maybePromise = ctx.decodeAudioData(arrayBuffer, done, fail);
+                    if (maybePromise && typeof maybePromise.then === 'function') {
+                        maybePromise.then(done, fail);
+                    }
+                } catch (err) {
+                    fail(err);
+                }
+            });
+        }
+
+        function ensureAudioContext() {
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return null;
+                if (!audioCtx) {
+                    audioCtx = new AudioCtx();
+                    preloadAllBuffers();
+                }
+                return audioCtx;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function decodeAudioFile(src) {
+            if (!src || typeof src !== 'string') return Promise.resolve(null);
+            if (decodedBuffers.has(src)) {
+                return Promise.resolve(decodedBuffers.get(src));
+            }
+            if (decodePromises.has(src)) {
+                return decodePromises.get(src);
+            }
+            const ctx = ensureAudioContext();
+            if (!ctx || typeof fetch !== 'function') {
+                return Promise.resolve(null);
+            }
+            const promise = fetch(src)
+                .then((res) => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status} beim Laden von ${src}`);
+                    return res.arrayBuffer();
+                })
+                .then((arrayBuffer) => decodeArrayBuffer(ctx, arrayBuffer))
+                .then((audioBuffer) => {
+                    if (audioBuffer) {
+                        decodedBuffers.set(src, audioBuffer);
+                    }
+                    decodePromises.delete(src);
+                    return audioBuffer || null;
+                })
+                .catch(() => {
+                    decodePromises.delete(src);
+                    return null;
+                });
+
+            decodePromises.set(src, promise);
+            return promise;
+        }
+
+        function preloadAllBuffers(preferredSrc) {
+            const ordered = [];
+            if (preferredSrc && typeof preferredSrc === 'string') {
+                ordered.push(preferredSrc);
+            }
+            KNOWN_ALARM_FILES.forEach((f) => {
+                if (!ordered.includes(f)) ordered.push(f);
+            });
+            ordered.forEach((file) => {
+                decodeAudioFile(file);
+            });
+        }
+
+        function resumeAudioContextWithTimeout(ctx, timeoutMs = 450) {
+            if (!ctx) return Promise.resolve(false);
+            if (ctx.state === 'running') return Promise.resolve(true);
+            return new Promise((resolve) => {
+                let settled = false;
+                const finish = (ok) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(ok);
+                };
+                const timer = setTimeout(() => finish(ctx.state === 'running'), timeoutMs);
+                try {
+                    const p = ctx.resume();
+                    if (p && typeof p.then === 'function') {
+                        p.then(() => finish(ctx.state === 'running')).catch(() => finish(false));
+                    } else {
+                        finish(ctx.state === 'running');
+                    }
+                } catch (e) {
+                    finish(false);
+                }
+            });
+        }
+
+        function isAnyHtmlAudioPlaying(excludeSrc = null) {
+            for (const [key, entry] of Object.entries(pool)) {
+                if (excludeSrc && key === excludeSrc) continue;
+                if (entry.isPlaying) return true;
+                if (entry.audio && !entry.audio.paused && !entry.audio.ended && !entry.unlocking) {
+                    return true;
+                }
+            }
+            for (const record of activeHtmlAudios) {
+                if (excludeSrc && record.src === excludeSrc) continue;
+                if (record.audio && !record.audio.paused && !record.audio.ended) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function unlockPooledElements(preferredSrc, opts = {}) {
+            const appleMobile = isAppleMobileDevice();
+            if (appleMobile) {
+                if (opts && opts.skipHtmlPoolOnApple) {
+                    return;
+                }
+                if (isAnyHtmlAudioPlaying()) {
+                    return;
+                }
+                const anyUnlocking = Object.values(pool).some((entry) => entry.unlocking);
+                if (anyUnlocking) {
+                    return;
+                }
+            }
+
+            const orderedFiles = [];
+            if (preferredSrc && typeof preferredSrc === 'string') {
+                orderedFiles.push(preferredSrc);
+            }
+            KNOWN_ALARM_FILES.forEach((f) => {
+                if (!orderedFiles.includes(f)) {
+                    orderedFiles.push(f);
+                }
+            });
+
+            let unlockedThisGesture = 0;
+            for (const filename of orderedFiles) {
+                if (appleMobile && unlockedThisGesture >= 1) {
+                    break;
+                }
+                try {
+                    const entry = getOrCreatePoolEntry(filename);
+                    if (entry.unlocked || entry.isPlaying || entry.unlocking) continue;
+
+                    entry.unlocking = true;
+                    unlockedThisGesture++;
+
+                    const el = entry.audio;
+                    el.muted = true;
+                    el.volume = 0;
+
+                    const finishUnlock = (succeeded) => {
+                        entry.unlocking = false;
+                        if (!entry.isPlaying) {
+                            try { el.pause(); } catch (e) {}
+                            try { el.currentTime = 0; } catch (e) {}
+                            el.muted = false;
+                            el.volume = 1;
+                        }
+                        if (succeeded) {
+                            entry.unlocked = true;
+                        }
+                        if (appleMobile && typeof syncMobileTimerKeepAlive === 'function') {
+                            syncMobileTimerKeepAlive();
+                        }
+                    };
+
+                    const playPromise = el.play();
+                    if (playPromise && typeof playPromise.then === 'function') {
+                        playPromise
+                            .then(() => finishUnlock(true))
+                            .catch(() => finishUnlock(false));
+                    } else {
+                        finishUnlock(true);
+                    }
+                } catch (e) {}
+            }
+        }
+
+        function unlock(preferredSrc, opts = {}) {
+            try {
+                const ctx = ensureAudioContext();
+                if (ctx) {
+                    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+                        ctx.resume().catch(() => {});
+                    }
+                    preloadAllBuffers(preferredSrc);
                 }
             } catch (e) {}
-        });
 
-        try {
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            if (AudioCtx) {
-                if (!alarmFallbackAudioCtx) {
-                    alarmFallbackAudioCtx = new AudioCtx();
-                }
-                if (alarmFallbackAudioCtx.state === 'suspended') {
-                    alarmFallbackAudioCtx.resume().catch(() => {});
-                }
-            }
-        } catch (e) {}
-    }
+            unlockPooledElements(preferredSrc, opts);
+        }
 
-    function playWebAudioFallbackBeep() {
-        try {
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            if (!AudioCtx) return;
-            if (!alarmFallbackAudioCtx) {
-                alarmFallbackAudioCtx = new AudioCtx();
+        function startWebAudioBuffer(ctx, buffer, handle, options = {}) {
+            if (!ctx || !buffer || (handle && handle.stopped)) return false;
+            try {
+                const source = ctx.createBufferSource();
+                source.buffer = buffer;
+                source.loop = Boolean(options && options.loop);
+                const gain = ctx.createGain();
+                const vol = (options && typeof options.volume === 'number') ? options.volume : 1;
+                gain.gain.setValueAtTime(vol, ctx.currentTime);
+                source.connect(gain);
+                gain.connect(ctx.destination);
+
+                handle.mode = 'webaudio-buffer';
+                handle.bufferSource = source;
+                handle.gainNode = gain;
+
+                source.onended = () => {
+                    try { source.disconnect(); } catch (e) {}
+                    try { gain.disconnect(); } catch (e) {}
+                    if (handle.bufferSource === source) {
+                        handle.bufferSource = null;
+                        handle.gainNode = null;
+                    }
+                    if (options && typeof options.onEnded === 'function' && !handle.stopped) {
+                        options.onEnded();
+                    }
+                };
+
+                source.start(0);
+                return true;
+            } catch (e) {
+                return false;
             }
-            const ctx = alarmFallbackAudioCtx;
-            const startBeep = () => {
+        }
+
+        function startEmergencyBeep(ctx, handle) {
+            if (handle && handle.stopped) return;
+            try {
+                if (!ctx || ctx.state !== 'running') return;
                 const now = ctx.currentTime;
+                const oscs = [];
                 [0, 0.28, 0.56].forEach((offset) => {
                     const osc = ctx.createOscillator();
                     const gain = ctx.createGain();
@@ -6293,71 +6512,250 @@ document.addEventListener('DOMContentLoaded', () => {
                     gain.connect(ctx.destination);
                     osc.start(now + offset);
                     osc.stop(now + offset + 0.24);
+                    oscs.push({ osc, gain });
                 });
-            };
-            if (ctx.state === 'suspended') {
-                ctx.resume().then(startBeep).catch(() => {});
-            } else {
-                startBeep();
+                if (handle) {
+                    handle.mode = 'webaudio-beep';
+                    handle.oscillators = oscs;
+                }
+            } catch (e) {}
+        }
+
+        function triggerWebAudioFallback(src, handle, options = {}) {
+            if (handle && handle.stopped) return;
+            const ctx = ensureAudioContext();
+            if (!ctx) return;
+            resumeAudioContextWithTimeout(ctx, 450).then((isRunning) => {
+                if (!isRunning || (handle && handle.stopped)) return;
+                const decoded = decodedBuffers.get(src);
+                if (decoded && startWebAudioBuffer(ctx, decoded, handle, options)) {
+                    return;
+                }
+                startEmergencyBeep(ctx, handle);
+            });
+        }
+
+        function handleHtmlAlarmIdle() {
+            if (isAnyHtmlAudioPlaying()) return;
+            while (deferredHtmlPlaybacks.length > 0) {
+                const next = deferredHtmlPlaybacks.shift();
+                if (!next || !next.handle || next.handle.stopped) continue;
+                next.handle.deferred = false;
+                playHtmlFallback(next.src, next.handle, next.options);
+                return;
             }
-        } catch (e) {}
-    }
+            if (typeof syncMobileTimerKeepAlive === 'function') {
+                syncMobileTimerKeepAlive();
+            }
+        }
 
-    function playAlarmAudioFile(filename) {
-        try {
-            const entry = getOrCreatePooledAlarmAudio(filename);
-            const usePooled = !entry.isPlaying;
-            const audioEl = usePooled ? entry.audio : new Audio(filename);
-            audioEl.loop = false;
-            audioEl.muted = false;
-            audioEl.volume = 1;
-            try { audioEl.currentTime = 0; } catch (e) {}
+        function playHtmlFallback(src, handle, options = {}) {
+            if (handle.stopped) return;
+            const appleMobile = isAppleMobileDevice();
 
-            let released = false;
-            const release = () => {
-                if (released) return;
-                released = true;
+            // Unter iOS/iPadOS keinen laufenden HTML5-Alarm abbrechen, sondern in Warteschlange einreihen
+            if (appleMobile && isAnyHtmlAudioPlaying()) {
+                if (!deferredHtmlPlaybacks.some((item) => item.handle === handle)) {
+                    if (deferredHtmlPlaybacks.length >= MAX_DEFERRED_HTML_QUEUE) {
+                        const dropped = deferredHtmlPlaybacks.shift();
+                        if (dropped && dropped.handle) {
+                            dropped.handle.deferred = false;
+                        }
+                    }
+                    handle.deferred = true;
+                    handle.mode = 'deferred-html';
+                    deferredHtmlPlaybacks.push({ src, handle, options });
+                }
+                return;
+            }
+
+            try {
+                const entry = getOrCreatePoolEntry(src);
+                const usePooled = !entry.isPlaying && !entry.unlocking;
+                const audioEl = usePooled ? entry.audio : new Audio(src);
+                audioEl.loop = Boolean(options && options.loop);
+                audioEl.muted = false;
+                audioEl.volume = (options && typeof options.volume === 'number') ? options.volume : 1;
+                try { audioEl.currentTime = 0; } catch (e) {}
+
+                const activeRecord = { audio: audioEl, src };
+                activeHtmlAudios.add(activeRecord);
                 if (usePooled) {
-                    entry.isPlaying = false;
+                    entry.isPlaying = true;
+                }
+
+                let released = false;
+                const releaseHtml = (triggerIdle = true) => {
+                    if (released) return;
+                    released = true;
+                    activeHtmlAudios.delete(activeRecord);
+                    if (usePooled) {
+                        entry.isPlaying = false;
+                    }
+                    try {
+                        audioEl.onended = null;
+                        audioEl.onerror = null;
+                        if (!audioEl.paused) audioEl.pause();
+                    } catch (e) {}
+                    if (handle.audio === audioEl) {
+                        handle.audio = null;
+                    }
+                    if (triggerIdle) {
+                        handleHtmlAlarmIdle();
+                    }
+                };
+
+                handle.mode = 'html5';
+                handle.audio = audioEl;
+                handle.releaseHtml = releaseHtml;
+
+                audioEl.onended = () => {
+                    releaseHtml(true);
+                    if (options && typeof options.onEnded === 'function' && !handle.stopped) {
+                        options.onEnded();
+                    }
+                };
+                audioEl.onerror = () => {
+                    releaseHtml(true);
+                };
+
+                const playPromise = audioEl.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch((err) => {
+                        console.error(`Fehler beim Abspielen von ${src}:`, err);
+                        releaseHtml(true);
+                        if (!handle.stopped) {
+                            triggerWebAudioFallback(src, handle, options);
+                        }
+                    });
+                }
+            } catch (e) {
+                console.error(`Konnte ${src} nicht laden:`, e);
+                triggerWebAudioFallback(src, handle, options);
+            }
+        }
+
+        function play(src, options = {}) {
+            const handle = {
+                src,
+                mode: 'pending',
+                stopped: false,
+                deferred: false,
+                audio: null,
+                bufferSource: null,
+                gainNode: null,
+                oscillators: null,
+                releaseHtml: null,
+                stop() {
+                    if (handle.stopped) return;
+                    handle.stopped = true;
+                    if (handle.deferred) {
+                        handle.deferred = false;
+                        const idx = deferredHtmlPlaybacks.findIndex((item) => item.handle === handle);
+                        if (idx !== -1) deferredHtmlPlaybacks.splice(idx, 1);
+                    }
+                    if (handle.bufferSource) {
+                        try { handle.bufferSource.onended = null; } catch (e) {}
+                        try { handle.bufferSource.stop(0); } catch (e) {}
+                        try { handle.bufferSource.disconnect(); } catch (e) {}
+                        handle.bufferSource = null;
+                    }
+                    if (handle.gainNode) {
+                        try { handle.gainNode.disconnect(); } catch (e) {}
+                        handle.gainNode = null;
+                    }
+                    if (Array.isArray(handle.oscillators)) {
+                        handle.oscillators.forEach(({ osc, gain }) => {
+                            try { osc.stop(0); } catch (e) {}
+                            try { osc.disconnect(); } catch (e) {}
+                            try { gain.disconnect(); } catch (e) {}
+                        });
+                        handle.oscillators = null;
+                    }
+                    if (handle.audio) {
+                        const el = handle.audio;
+                        handle.audio = null;
+                        try {
+                            el.onended = null;
+                            el.onerror = null;
+                            el.pause();
+                            el.currentTime = 0;
+                        } catch (e) {}
+                        if (typeof handle.releaseHtml === 'function') {
+                            const rel = handle.releaseHtml;
+                            handle.releaseHtml = null;
+                            rel(true);
+                        }
+                    }
                 }
             };
 
-            if (usePooled) {
-                entry.isPlaying = true;
-            }
-            audioEl.onended = release;
-            audioEl.onerror = release;
+            try {
+                const ctx = ensureAudioContext();
+                const decoded = decodedBuffers.get(src);
 
-            const playPromise = audioEl.play();
-            if (playPromise && typeof playPromise.catch === 'function') {
-                playPromise.catch((err) => {
-                    console.error(`Fehler beim Abspielen von ${filename}:`, err);
-                    release();
-                    playWebAudioFallbackBeep();
-                });
-            }
+                // 1. Bevorzugt dekodierten AudioBuffer über laufenden AudioContext abspielen
+                //    (Mehrkanal-fähig auf Desktop, Android & iOS; stört kein laufendes HTML5-Keep-Alive)
+                if (ctx && ctx.state === 'running' && decoded) {
+                    if (startWebAudioBuffer(ctx, decoded, handle, options)) {
+                        return handle;
+                    }
+                }
 
-            return { audio: audioEl, release };
-        } catch (e) {
-            console.error(`Konnte ${filename} nicht laden:`, e);
-            playWebAudioFallbackBeep();
-            return null;
+                // Falls noch nicht dekodiert, Dekodierung im Hintergrund anstoßen
+                if (ctx && !decoded) {
+                    decodeAudioFile(src);
+                }
+
+                // 2. Direkter HTML5-<audio>-Pool-Fallback (mit iOS-Warteschlange & Web-Audio-Notfall-Fallback)
+                playHtmlFallback(src, handle, options);
+                return handle;
+            } catch (e) {
+                console.error(`Konnte ${src} nicht laden:`, e);
+                triggerWebAudioFallback(src, handle, options);
+                return handle;
+            }
         }
+
+        function stop(handle) {
+            if (!handle) return;
+            if (typeof handle.stop === 'function') {
+                handle.stop();
+                return;
+            }
+            try {
+                if (handle.audio) {
+                    handle.audio.onended = null;
+                    handle.audio.onerror = null;
+                    handle.audio.pause();
+                    handle.audio.currentTime = 0;
+                }
+            } catch (e) {}
+            if (typeof handle.release === 'function') {
+                handle.release();
+            }
+        }
+
+        return {
+            unlock,
+            unlockPooledElements,
+            play,
+            stop,
+            isAnyHtmlAudioPlaying,
+            handleHtmlAlarmIdle
+        };
+    }
+
+    function unlockAlarmAudioPool(preferredSrc, opts) {
+        alarmAudioManager.unlock(preferredSrc, opts);
+    }
+
+    function playAlarmAudioFile(filename, options) {
+        return alarmAudioManager.play(filename, options);
     }
 
     function stopAlarmAudioInstance(handle) {
-        if (!handle) return;
-        try {
-            if (handle.audio) {
-                handle.audio.onended = null;
-                handle.audio.onerror = null;
-                handle.audio.pause();
-                handle.audio.currentTime = 0;
-            }
-        } catch (e) {}
-        if (typeof handle.release === 'function') {
-            handle.release();
-        }
+        alarmAudioManager.stop(handle);
     }
 
     function syncAllRunningTimers() {
@@ -6563,6 +6961,7 @@ document.addEventListener('DOMContentLoaded', () => {
             item.startedAt = null;
             item.currentMs = 0;
             item.alarmRinging = true;
+            syncMobileTimerKeepAlive();
             playAlarmSoundForItem(item);
 
             item.dismissBannerFn = showPersistentTimerAlarmNotification(widget, item, () => {
@@ -6829,7 +7228,9 @@ document.addEventListener('DOMContentLoaded', () => {
                             item.endAt = null;
                             item.startedAt = null;
                         } else {
-                            unlockAlarmAudioPool();
+                            unlockAlarmAudioPool('Alarmton1.mp3', {
+                                skipHtmlPoolOnApple: isMobileTouchDevice() && isMobileTimerBgEnabled()
+                            });
                             if (item.kind === 'timer') {
                                 requestDesktopNotificationPermissionIfNeeded();
                                 if (item.currentMs <= 0) {
@@ -6890,7 +7291,7 @@ document.addEventListener('DOMContentLoaded', () => {
         function addEntry(forcedKind) {
             const kind = forcedKind || state.mode;
             if (kind === 'timer') {
-                unlockAlarmAudioPool();
+                unlockAlarmAudioPool('Alarmton1.mp3');
                 requestDesktopNotificationPermissionIfNeeded();
                 const h = Math.max(0, parseInt(inputH ? inputH.value : '0', 10) || 0);
                 const m = Math.max(0, parseInt(inputM ? inputM.value : '0', 10) || 0);
@@ -6962,7 +7363,7 @@ document.addEventListener('DOMContentLoaded', () => {
         state.addEntry = addEntry;
         state.syncNow = syncRunningItems;
         state.testAlarmSound = () => {
-            unlockAlarmAudioPool();
+            unlockAlarmAudioPool('Alarmton1.mp3', { skipHtmlPoolOnApple: true });
             playAlarmAudioFile('Alarmton1.mp3');
         };
         state.clearAll = () => {
@@ -11216,6 +11617,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const taskText = input.value.trim();
             if (taskText) {
                 addTodoItem(todoList, { text: taskText });
+                unlockAlarmAudioPool('Alarmton2.mp3');
                 input.value = '';
                 input.focus();
                 markAsDirty();
@@ -11261,7 +11663,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 // Alarmton für Mobilgeräte entsperren & ggf. Benachrichtigungs-Erlaubnis anfragen
-                unlockAlarmAudioPool();
+                unlockAlarmAudioPool('Alarmton2.mp3');
                 requestDesktopNotificationPermissionIfNeeded();
                 markAsDirty();
                 saveState();
@@ -11693,7 +12095,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (dateInp && dateInp.value) ev.date = dateInp.value;
                 if (timeInp && timeInp.value) ev.time = timeInp.value;
                 ev.alarmTriggered = false;
-                unlockAlarmAudioPool();
+                unlockAlarmAudioPool('Alarmton2.mp3');
                 requestDesktopNotificationPermissionIfNeeded();
                 if (state.view === 'list') renderAllAppointmentsList();
                 if (state.view === 'add') renderDayAppointmentsInAddPanel();
@@ -11775,7 +12177,7 @@ document.addEventListener('DOMContentLoaded', () => {
             addTitleInput.value = '';
             addTitleInput.focus();
 
-            unlockAlarmAudioPool();
+            unlockAlarmAudioPool('Alarmton2.mp3');
             requestDesktopNotificationPermissionIfNeeded();
             updateBellCounter();
             renderDayAppointmentsInAddPanel();
@@ -12509,7 +12911,7 @@ document.addEventListener('DOMContentLoaded', () => {
             alarmSoundHandle = playAlarmAudioFile('Alarmton2.mp3');
         };
         playOnce();
-        soundLoopInterval = setInterval(playOnce, 3500);
+        soundLoopInterval = setInterval(playOnce, 6000);
 
         const dateFormatted = formatGermanDateShort(appt.date);
         const scheduleInfo = `Termin am <strong>${escapeHtmlForFinder(dateFormatted)}</strong> um <strong>${escapeHtmlForFinder(appt.time)} Uhr</strong>`;
@@ -12595,9 +12997,17 @@ document.addEventListener('DOMContentLoaded', () => {
     function setupTodoAlarms() {
         initAlarmNotificationMessageListener();
         // Entsperre die Alarmtöne beim allerersten Tippen/Klicken automatisch für mobile Browser
-        document.addEventListener('pointerdown', () => {
-            unlockAlarmAudioPool();
-        }, { once: true, passive: true });
+        document.addEventListener('pointerdown', (e) => {
+            const target = e && e.target;
+            const isTimerPlayPause = Boolean(target && typeof target.closest === 'function' && target.closest('.ts-btn-playpause'));
+            if (isTimerPlayPause) {
+                unlockAlarmAudioPool('Alarmton1.mp3', {
+                    skipHtmlPoolOnApple: isMobileTouchDevice() && isMobileTimerBgEnabled()
+                });
+            } else {
+                unlockAlarmAudioPool();
+            }
+        }, { capture: true, once: true, passive: true });
 
         // Prüfe alle 15 Sekunden, ob Aufgaben oder Kalender-Termine fällig sind.
         setInterval(() => {
