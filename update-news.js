@@ -28,6 +28,17 @@
 
 window.CLAVIS_UPDATE_NEWS = [
     {
+        id: '2026-12-18-youtube-shuffle-autoplay-channel-id',
+        date: '2026-12-18',
+        version: 'v1.0.6',
+        title: 'YouTube Zufallswiedergabe & Autoplay + Neues YouTube Kanal-ID Finder Widget',
+        items: [
+            'Neue Umschalt-Buttons für Zufallswiedergabe (Shuffle) und Autoplay direkt links neben dem Mülleimer-Symbol in der Fußleiste des YouTube RSS-Feed-Widgets (synchronisiert mit der Großansicht / Theater-Ansicht) – inklusive gespeicherter Einstellungen und intelligentem Wiedergabeverlauf.',
+            'Nahtlose Videoübergänge per YouTube IFrame loadVideoById direkt im aktiven Player, damit das automatische Abspielen des nächsten Videos flüssig und ohne Neuladen des Players funktioniert – optimiert für Desktop & Android.',
+            'Neues eigenständiges YouTube Kanal-ID Finder Widget (über das Tab-Menü „Widgetvorlagen“ verfügbar): Beliebige YouTube-Kanal-URL, ein @Handle oder einen Video-Link einfügen, die zugehörige UC… Kanal-ID ermitteln, mit einem Klick in die Zwischenablage kopieren und den gespeicherten Verlauf verwalten oder leeren.'
+        ]
+    },
+    {
         id: '2026-12-16-youtube-rss-widget',
         date: '2026-12-16',
         version: 'v1.0.5',
