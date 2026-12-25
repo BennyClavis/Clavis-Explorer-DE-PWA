@@ -28,6 +28,20 @@
 
 window.CLAVIS_UPDATE_NEWS = [
     {
+        id: '2026-12-21-yt-vmusic-flow-widget',
+        date: '2026-12-21',
+        version: 'v1.0.8',
+        title: 'Neues YT-VMusic Flow Widget (YouTube-Video Music Flow Player)',
+        items: [
+            'Neues eigenständiges Musikplayer-Widget „YT-VMusic Flow“ (über das Tab-Menü „Widgetvorlagen“ verfügbar) für endlose Musik-Flows über die offizielle YouTube Data API v3 und den offiziellen 16:9 YouTube IFrame Player.',
+            'Neues Eingabefeld für den eigenen kostenlosen YouTube Data API v3 Schlüssel direkt im Hauptmenü unter „Menüoptionen“ (inkl. lokalem Speicher, Backup-Export/-Import und intelligentem 24h-Such-Cache zum Schutz des Tageskontingents).',
+            'Kompakter 3-Wege-Umschalter direkt im Widget-Header („🔒 Privat“ über youtube-nocookie.com → „▶ YT-Konto“ über youtube.com für YouTube Premium → „📱 YT-App“ zum Übergeben der kompletten geladenen Flow-Warteschlange mit bis zu 50 Titeln direkt an die YouTube-App für werbefreie Hintergrundwiedergabe unterwegs) sowie komplette Steuer- und Lautstärkeleiste (inkl. Mausrad-Regelung).',
+            'Unterbrechungsfreie Wiedergabe bei Layout-Wechseln: Laufende YouTube-Widgets (YT-VMusic Flow & YouTube RSS-Feed) laufen beim Maximieren/Verkleinern des Browserfensters sowie beim Verschieben per Drag & Drop nahtlos weiter, ohne von vorne zu starten.',
+            'Aufklappbare Flow-Menüs (standardmäßig kompakt zugeklappt) für alle 15 Stimmungen & Anlässe und alle 26 Genres mit Mehrfachauswahl, buntem Multi-Genre- & Stimmungs-Mix (Round-Robin über mehrere Kombinationen), Komplexitäts-Buttons (1–5) vor allen drei Shuffle-Buttons (🔀) sowie klickbarem Status-Indikator (Grün/Gelb/Rot) zum aktiven Laden und Neu-Mischen.',
+            'Integrierte Flow-Extras: Entdecker-Mix-Regler (❤️ Favoriten ↔ ✨ 100 % Neu entdecken), Track-Längen-Filter (≤10m / ≤6m / Alle) zum Sperren langer Stunden-Mixe inkl. Künstler-Abwechslung, optionaler KI-Musik-Filter (KI / KI✕), lokale ❤️ Favoritenliste, 🚫 lokale Sperrliste für einzelne Titel oder ganze Kanäle sowie automatisches Überspringen nicht einbettbarer Videos.'
+        ]
+    },
+    {
         id: '2026-12-19-youtube-player-mode-toggle',
         date: '2026-12-19',
         version: 'v1.0.7',
