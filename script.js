@@ -413,6 +413,18 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                         closeAllMenus();
                         break;
+                    case 'browser-slideshow-export-folders':
+                        if (widget && widget.browserSlideshowState && typeof widget.browserSlideshowState.exportFolders === 'function') {
+                            widget.browserSlideshowState.exportFolders();
+                        }
+                        closeAllMenus();
+                        break;
+                    case 'browser-slideshow-import-folders':
+                        if (widget && widget.browserSlideshowState && typeof widget.browserSlideshowState.importFolders === 'function') {
+                            widget.browserSlideshowState.importFolders();
+                        }
+                        closeAllMenus();
+                        break;
                     case 'browser-slideshow-open-github':
                         window.open('https://bennyclavis.github.io/Local-Slideshow/', '_blank', 'noopener,noreferrer');
                         closeAllMenus();
@@ -2318,6 +2330,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 <div class="bs-folder-empty">Noch keine Ordner ausgewählt.</div>
                             </div>
                             <button type="button" class="bs-btn bs-btn-restore" style="display: none;">🔄 Gespeicherte Ordner reaktivieren</button>
+                            <button type="button" class="bs-btn bs-btn-match-parent" style="display: none;" title="Einen gemeinsamen Hauptordner (z. B. Bilder) wählen, um alle nicht verknüpften Ordner aus der importierten Liste automatisch zu finden">🔍 Überordner automatisch zuordnen</button>
                             <div class="bs-btn-row">
                                 <button type="button" class="bs-btn bs-btn-add" title="Kompletten Bilder-Ordner inkl. Unterordnern auswählen">+ Ordner wählen</button>
                                 <button type="button" class="bs-btn bs-btn-files" title="Einzelne Bilder auswählen">+ Bilder</button>
@@ -2366,6 +2379,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
                     <input type="file" class="bs-folder-input" webkitdirectory directory multiple style="display: none;">
                     <input type="file" class="bs-files-input" multiple accept="image/*" style="display: none;">
+                    <input type="file" class="bs-folder-import-input" accept=".json,application/json" style="display: none;">
+                    <input type="file" class="bs-parent-match-input" webkitdirectory directory multiple style="display: none;">
 
                     <div class="bs-slideshow-stage"></div>
 
@@ -3312,6 +3327,9 @@ document.addEventListener('DOMContentLoaded', () => {
                                 <li data-action="browser-slideshow-rescan">Ordner neu scannen (🔄)</li>
                                 <li data-action="browser-slideshow-toggle-pause">Pause / Fortsetzen (⏯)</li>
                                 <li class="menu-separator"></li>
+                                <li data-action="browser-slideshow-export-folders">Ordnerliste exportieren (.json)</li>
+                                <li data-action="browser-slideshow-import-folders">Ordnerliste importieren (.json)</li>
+                                <li class="menu-separator"></li>
                                 <li data-action="browser-slideshow-open-github">Link-Browser-Slideshow-Github Version</li>` : ''}
                             ${type === 'slideshow' ? `
                                 <li data-action="slideshow-add-images">Bilder hinzufügen <small>(max. 2MB / Bild)</small></li>
@@ -3731,6 +3749,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const setupOverlay = widget.querySelector(".bs-setup-overlay");
         const folderListEl = widget.querySelector(".bs-folder-list");
         const restoreBtn = widget.querySelector(".bs-btn-restore");
+        const matchParentBtn = widget.querySelector(".bs-btn-match-parent");
         const addFolderBtn = widget.querySelector(".bs-btn-add");
         const addFilesBtn = widget.querySelector(".bs-btn-files");
         const clearFoldersBtn = widget.querySelector(".bs-btn-clear");
@@ -3746,6 +3765,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const folderInput = widget.querySelector(".bs-folder-input");
         const filesInput = widget.querySelector(".bs-files-input");
+        const folderImportInput = widget.querySelector(".bs-folder-import-input");
+        const parentMatchInput = widget.querySelector(".bs-parent-match-input");
 
         const stage = widget.querySelector(".bs-slideshow-stage");
         const infoContainer = widget.querySelector(".bs-info-container");
@@ -3779,7 +3800,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (effectSelect) effectSelect.value = initialEffect;
         if (dynamicCheckbox) dynamicCheckbox.checked = initialDynamic;
 
-        let selectedFolders = []; // [{ name, handle, files, isFallback }]
+        let selectedFolders = []; // [{ name, handle, files, isFallback, status, expectedCount }]
         let masterImageFiles = []; // [{ file, folder, path, parentHandle }]
         let playQueue = [];
         let currentIndex = -1;
@@ -3791,6 +3812,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let activeObjectUrls = new Set();
         let dbInstance = null;
         let isHovered = false;
+        let pendingRelinkIndex = -1;
 
         const state = {
             interval: initialInterval,
@@ -3801,6 +3823,8 @@ document.addEventListener('DOMContentLoaded', () => {
             showSetup: null,
             rescanFolders: null,
             togglePause: null,
+            exportFolders: null,
+            importFolders: null,
             cleanup: null
         };
         widget.browserSlideshowState = state;
@@ -3837,7 +3861,7 @@ document.addEventListener('DOMContentLoaded', () => {
             activeObjectUrls.clear();
         }
 
-        // --- IndexedDB (SlideshowDB kompatibel mit Local-Slideshow) ---
+        // --- IndexedDB (SlideshowDB kompatibel mit Local-Slideshow, v3 mit Handle-Cache für JSON-Import) ---
         function initDB() {
             return new Promise((resolve) => {
                 if (!window.indexedDB) {
@@ -3849,7 +3873,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
                 try {
-                    const request = indexedDB.open("SlideshowDB", 2);
+                    const request = indexedDB.open("SlideshowDB", 3);
                     request.onupgradeneeded = (e) => {
                         const db = e.target.result;
                         if (!db.objectStoreNames.contains("folders")) {
@@ -3858,9 +3882,16 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (!db.objectStoreNames.contains("favorites")) {
                             db.createObjectStore("favorites", { keyPath: "path" });
                         }
+                        if (!db.objectStoreNames.contains("folderHandleCache")) {
+                            db.createObjectStore("folderHandleCache", { keyPath: "name" });
+                        }
                     };
                     request.onsuccess = (e) => {
                         dbInstance = e.target.result;
+                        dbInstance.onversionchange = () => {
+                            try { dbInstance.close(); } catch (err) {}
+                            dbInstance = null;
+                        };
                         resolve(dbInstance);
                     };
                     request.onerror = () => resolve(null);
@@ -3870,13 +3901,29 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
 
+        async function cacheFolderHandleInDB(name, handle) {
+            if (!name || !handle) return;
+            const db = await initDB();
+            if (!db || !db.objectStoreNames.contains("folderHandleCache")) return;
+            try {
+                const tx = db.transaction("folderHandleCache", "readwrite");
+                tx.objectStore("folderHandleCache").put({ name, handle, updatedAt: Date.now() });
+            } catch (e) {}
+        }
+
         async function saveFolderToDB(name, handle) {
             if (!handle) return;
             const db = await initDB();
             if (!db) return;
             try {
-                const tx = db.transaction("folders", "readwrite");
+                const stores = db.objectStoreNames.contains("folderHandleCache")
+                    ? ["folders", "folderHandleCache"]
+                    : ["folders"];
+                const tx = db.transaction(stores, "readwrite");
                 tx.objectStore("folders").put({ name, handle });
+                if (stores.includes("folderHandleCache")) {
+                    tx.objectStore("folderHandleCache").put({ name, handle, updatedAt: Date.now() });
+                }
             } catch (e) {}
         }
 
@@ -3911,6 +3958,37 @@ document.addEventListener('DOMContentLoaded', () => {
                     resolve([]);
                 }
             });
+        }
+
+        async function getAllKnownHandlesFromDB() {
+            const db = await initDB();
+            if (!db) return [];
+            const results = new Map();
+            const readStore = (storeName) => new Promise((resolve) => {
+                if (!db.objectStoreNames.contains(storeName)) {
+                    resolve([]);
+                    return;
+                }
+                try {
+                    const tx = db.transaction(storeName, "readonly");
+                    const req = tx.objectStore(storeName).getAll();
+                    req.onsuccess = () => resolve(req.result || []);
+                    req.onerror = () => resolve([]);
+                } catch (e) {
+                    resolve([]);
+                }
+            });
+            const [cached, saved] = await Promise.all([
+                readStore("folderHandleCache"),
+                readStore("folders")
+            ]);
+            cached.forEach(item => {
+                if (item && item.name && item.handle) results.set(item.name, item);
+            });
+            saved.forEach(item => {
+                if (item && item.name && item.handle) results.set(item.name, item);
+            });
+            return Array.from(results.values());
         }
 
         async function saveFavoriteToDB(favObj) {
@@ -3984,7 +4062,9 @@ document.addEventListener('DOMContentLoaded', () => {
         function rebuildMasterFileList() {
             masterImageFiles = [];
             selectedFolders.forEach(folder => {
-                masterImageFiles = masterImageFiles.concat(folder.files);
+                if (Array.isArray(folder.files) && folder.files.length > 0) {
+                    masterImageFiles = masterImageFiles.concat(folder.files);
+                }
             });
             updateFolderUI();
         }
@@ -3992,6 +4072,8 @@ document.addEventListener('DOMContentLoaded', () => {
         function updateFolderUI() {
             if (!folderListEl) return;
             folderListEl.innerHTML = "";
+            let unlinkedCount = 0;
+
             if (selectedFolders.length === 0) {
                 folderListEl.innerHTML = `<div class="bs-folder-empty">Noch keine Ordner ausgewählt.</div>`;
                 if (startBtn) {
@@ -4001,12 +4083,54 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (clearFoldersBtn) clearFoldersBtn.style.display = "none";
             } else {
                 selectedFolders.forEach((folder, index) => {
+                    const status = folder.status || "linked";
                     const item = document.createElement("div");
                     item.className = "bs-folder-item";
+                    if (status === "unlinked") {
+                        item.classList.add("bs-folder-item-unlinked");
+                        unlinkedCount++;
+                    } else if (status === "needs-permission") {
+                        item.classList.add("bs-folder-item-pending");
+                    }
+
                     const nameSpan = document.createElement("span");
                     nameSpan.className = "bs-folder-name";
-                    nameSpan.textContent = `📁 ${folder.name} (${folder.files.length})`;
-                    nameSpan.title = `${folder.name} (${folder.files.length} Bilder)`;
+
+                    if (status === "unlinked") {
+                        const hint = typeof folder.expectedCount === "number" && folder.expectedCount > 0
+                            ? ` (zuletzt ${folder.expectedCount} Bilder)`
+                            : "";
+                        nameSpan.textContent = `⚠️ ${folder.name} (nicht verknüpft)`;
+                        nameSpan.title = `Ordner "${folder.name}"${hint} – bitte über "Verknüpfen" oder "Überordner automatisch zuordnen" neu verbinden`;
+                    } else if (status === "needs-permission") {
+                        nameSpan.textContent = `🔒 ${folder.name} (Freigabe nötig)`;
+                        nameSpan.title = `Ordner "${folder.name}" wurde erkannt – Klick auf 🔓 zum Reaktivieren`;
+                    } else {
+                        nameSpan.textContent = `📁 ${folder.name} (${folder.files.length})`;
+                        nameSpan.title = `${folder.name} (${folder.files.length} Bilder)`;
+                    }
+
+                    const actionsWrap = document.createElement("div");
+                    actionsWrap.className = "bs-folder-item-actions";
+
+                    if (status === "unlinked") {
+                        const linkBtn = document.createElement("button");
+                        linkBtn.type = "button";
+                        linkBtn.className = "bs-folder-link-btn";
+                        linkBtn.textContent = "📂 Verknüpfen";
+                        linkBtn.title = `Ordner "${folder.name}" manuell auswählen und verknüpfen`;
+                        linkBtn.addEventListener("click", () => relinkSingleFolder(index));
+                        actionsWrap.appendChild(linkBtn);
+                    } else if (status === "needs-permission") {
+                        const unlockBtn = document.createElement("button");
+                        unlockBtn.type = "button";
+                        unlockBtn.className = "bs-folder-unlock-btn";
+                        unlockBtn.textContent = "🔓";
+                        unlockBtn.title = `Zugriff für "${folder.name}" jetzt bestätigen`;
+                        unlockBtn.addEventListener("click", () => activatePendingFolder(index));
+                        actionsWrap.appendChild(unlockBtn);
+                    }
+
                     const remBtn = document.createElement("button");
                     remBtn.type = "button";
                     remBtn.className = "bs-folder-remove-btn";
@@ -4020,8 +4144,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         rebuildMasterFileList();
                         await checkSavedFoldersState();
                     });
+                    actionsWrap.appendChild(remBtn);
+
                     item.appendChild(nameSpan);
-                    item.appendChild(remBtn);
+                    item.appendChild(actionsWrap);
                     folderListEl.appendChild(item);
                 });
                 const total = masterImageFiles.length;
@@ -4030,6 +4156,15 @@ document.addEventListener('DOMContentLoaded', () => {
                     startBtn.textContent = `Diashow starten (${total} Bilder)`;
                 }
                 if (clearFoldersBtn) clearFoldersBtn.style.display = "inline-flex";
+            }
+
+            if (matchParentBtn) {
+                if (unlinkedCount > 0) {
+                    matchParentBtn.style.display = "inline-flex";
+                    matchParentBtn.textContent = `🔍 Überordner automatisch zuordnen (${unlinkedCount})`;
+                } else {
+                    matchParentBtn.style.display = "none";
+                }
             }
         }
 
@@ -4052,14 +4187,31 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             let unmountedCount = 0;
             for (const item of saved) {
-                const alreadyLoaded = selectedFolders.some(f => f.name === item.name);
-                if (alreadyLoaded) continue;
+                if (item && item.name && item.handle) {
+                    await cacheFolderHandleInDB(item.name, item.handle);
+                }
+                const existingIdx = selectedFolders.findIndex(f => f.name === item.name);
+                if (existingIdx !== -1 && (selectedFolders[existingIdx].status || "linked") === "linked") {
+                    continue;
+                }
                 try {
                     if (item.handle && typeof item.handle.queryPermission === "function") {
                         const perm = await item.handle.queryPermission({ mode: "read" });
                         if (perm === "granted") {
                             const files = await scanFilesRecursively(item.handle, item.name);
-                            selectedFolders.push({ name: item.name, handle: item.handle, files, isFallback: false });
+                            const linkedObj = {
+                                name: item.name,
+                                handle: item.handle,
+                                files,
+                                isFallback: false,
+                                status: "linked",
+                                expectedCount: files.length
+                            };
+                            if (existingIdx !== -1) {
+                                selectedFolders[existingIdx] = linkedObj;
+                            } else {
+                                selectedFolders.push(linkedObj);
+                            }
                         } else {
                             unmountedCount++;
                         }
@@ -4077,12 +4229,89 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
-        // --- Ordner hinzufügen (Native Directory Picker + Linux Mint webkitdirectory Fallback) ---
-        async function addFolder() {
+        async function activatePendingFolder(index) {
+            const folder = selectedFolders[index];
+            if (!folder || !folder.handle) return;
+            try {
+                const perm = await folder.handle.requestPermission({ mode: "read" });
+                if (perm === "granted") {
+                    setStatusMessage(`Lade "${folder.name}"...`, 0);
+                    const files = await scanFilesRecursively(folder.handle, folder.name);
+                    selectedFolders[index] = {
+                        name: folder.name,
+                        handle: folder.handle,
+                        files,
+                        isFallback: false,
+                        status: "linked",
+                        expectedCount: files.length
+                    };
+                    await saveFolderToDB(folder.name, folder.handle);
+                    rebuildMasterFileList();
+                    await checkSavedFoldersState();
+                    setStatusMessage(`Ordner "${folder.name}" (${files.length} Bilder) reaktiviert.`);
+                } else {
+                    setStatusMessage(`Zugriff auf "${folder.name}" wurde nicht bestätigt.`);
+                }
+            } catch (err) {
+                console.warn("Konnte Ordner nicht reaktivieren:", folder.name, err);
+                setStatusMessage(`Ordner "${folder.name}" konnte nicht geöffnet werden – bitte neu verknüpfen.`);
+                selectedFolders[index].handle = null;
+                selectedFolders[index].status = "unlinked";
+                updateFolderUI();
+            }
+        }
+
+        async function relinkSingleFolder(index) {
+            const targetFolder = selectedFolders[index];
+            if (!targetFolder) return;
             if (typeof window.showDirectoryPicker === "function") {
                 try {
                     const dirHandle = await window.showDirectoryPicker();
-                    if (selectedFolders.some(f => f.name === dirHandle.name)) {
+                    const duplicateIdx = selectedFolders.findIndex((f, i) => i !== index && f.name === dirHandle.name && (f.status || "linked") === "linked");
+                    if (duplicateIdx !== -1) {
+                        setStatusMessage(`Ordner "${dirHandle.name}" ist bereits verknüpft.`);
+                        return;
+                    }
+                    setStatusMessage(`Durchsuche "${dirHandle.name}"...`, 0);
+                    const files = await scanFilesRecursively(dirHandle, dirHandle.name);
+                    if (files.length === 0) {
+                        setStatusMessage(`Keine Bilder im Ordner "${dirHandle.name}" gefunden.`);
+                        return;
+                    }
+                    selectedFolders[index] = {
+                        name: dirHandle.name,
+                        handle: dirHandle,
+                        files,
+                        isFallback: false,
+                        status: "linked",
+                        expectedCount: files.length
+                    };
+                    await saveFolderToDB(dirHandle.name, dirHandle);
+                    rebuildMasterFileList();
+                    await checkSavedFoldersState();
+                    setStatusMessage(`✅ Ordner "${dirHandle.name}" (${files.length} Bilder) verknüpft.`);
+                    return;
+                } catch (err) {
+                    if (err && err.name === "AbortError") {
+                        return;
+                    }
+                }
+            }
+            if (folderInput) {
+                pendingRelinkIndex = index;
+                folderInput.value = "";
+                folderInput.click();
+            }
+        }
+
+        // --- Ordner hinzufügen (Native Directory Picker + Linux Mint webkitdirectory Fallback) ---
+        async function addFolder() {
+            pendingRelinkIndex = -1;
+            if (typeof window.showDirectoryPicker === "function") {
+                try {
+                    const dirHandle = await window.showDirectoryPicker();
+                    const existingIdx = selectedFolders.findIndex(f => f.name === dirHandle.name);
+                    if (existingIdx !== -1 && (selectedFolders[existingIdx].status || "linked") === "linked") {
                         setStatusMessage(`Ordner "${dirHandle.name}" ist bereits in der Liste.`);
                         return;
                     }
@@ -4092,12 +4321,19 @@ document.addEventListener('DOMContentLoaded', () => {
                         setStatusMessage(`Keine Bilder im Ordner "${dirHandle.name}" gefunden.`);
                         return;
                     }
-                    selectedFolders.push({
+                    const newFolderObj = {
                         name: dirHandle.name,
                         handle: dirHandle,
                         files: files,
-                        isFallback: false
-                    });
+                        isFallback: false,
+                        status: "linked",
+                        expectedCount: files.length
+                    };
+                    if (existingIdx !== -1) {
+                        selectedFolders[existingIdx] = newFolderObj;
+                    } else {
+                        selectedFolders.push(newFolderObj);
+                    }
                     await saveFolderToDB(dirHandle.name, dirHandle);
                     rebuildMasterFileList();
                     await checkSavedFoldersState();
@@ -4117,6 +4353,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         function handleFolderInputFiles(fileList, isSingleFilesMode = false) {
+            const relinkIdx = isSingleFilesMode ? -1 : pendingRelinkIndex;
+            pendingRelinkIndex = -1;
             if (!fileList || fileList.length === 0) return;
             const groupedByRoot = new Map();
 
@@ -4154,10 +4392,22 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             let addedCount = 0;
+            let usedRelinkSlot = false;
             groupedByRoot.forEach((files, folderName) => {
-                let targetName = folderName;
+                const targetName = folderName;
                 const existingIdx = selectedFolders.findIndex(f => f.name === targetName);
-                if (existingIdx !== -1 && isSingleFilesMode) {
+                if (!usedRelinkSlot && relinkIdx >= 0 && relinkIdx < selectedFolders.length && (existingIdx === -1 || existingIdx === relinkIdx)) {
+                    selectedFolders[relinkIdx] = {
+                        name: targetName,
+                        handle: null,
+                        files: files,
+                        isFallback: true,
+                        status: "linked",
+                        expectedCount: files.length
+                    };
+                    addedCount += files.length;
+                    usedRelinkSlot = true;
+                } else if (existingIdx !== -1 && isSingleFilesMode) {
                     // Bei Einzelbildern ergänzen
                     const existingPaths = new Set(selectedFolders[existingIdx].files.map(f => f.path));
                     files.forEach(f => {
@@ -4166,15 +4416,22 @@ document.addEventListener('DOMContentLoaded', () => {
                             addedCount++;
                         }
                     });
+                    selectedFolders[existingIdx].status = "linked";
                 } else if (existingIdx !== -1) {
                     selectedFolders[existingIdx].files = files;
+                    selectedFolders[existingIdx].handle = null;
+                    selectedFolders[existingIdx].isFallback = true;
+                    selectedFolders[existingIdx].status = "linked";
+                    selectedFolders[existingIdx].expectedCount = files.length;
                     addedCount += files.length;
                 } else {
                     selectedFolders.push({
                         name: targetName,
                         handle: null,
                         files: files,
-                        isFallback: true
+                        isFallback: true,
+                        status: "linked",
+                        expectedCount: files.length
                     });
                     addedCount += files.length;
                 }
@@ -4184,24 +4441,463 @@ document.addEventListener('DOMContentLoaded', () => {
             setStatusMessage(`${addedCount} Bilder erfolgreich geladen.`);
         }
 
+        // --- Überordner durchsuchen & nicht verknüpfte Ordner automatisch zuordnen ---
+        async function matchUnlinkedViaParentFolder() {
+            const unlinkedEntries = selectedFolders
+                .map((folder, index) => ({ folder, index }))
+                .filter(item => item.folder.status === "unlinked");
+
+            if (unlinkedEntries.length === 0) {
+                setStatusMessage("Alle Ordner sind bereits verknüpft.");
+                return;
+            }
+
+            if (typeof window.showDirectoryPicker === "function") {
+                try {
+                    const parentHandle = await window.showDirectoryPicker();
+                    setStatusMessage(`Durchsuche "${parentHandle.name}" nach ${unlinkedEntries.length} Ordner(n)...`, 0);
+
+                    const remainingExact = new Map();
+                    const remainingLower = new Map();
+                    unlinkedEntries.forEach(({ folder, index }) => {
+                        remainingExact.set(folder.name, index);
+                        const lower = folder.name.toLowerCase();
+                        if (!remainingLower.has(lower)) {
+                            remainingLower.set(lower, index);
+                        }
+                    });
+
+                    const skipDirNames = new Set([".git", "node_modules", "$recycle.bin", "system volume information", ".trash", ".trash-1000"]);
+                    const matchedHandles = new Map(); // index -> { name, handle }
+                    const queue = [{ handle: parentHandle, depth: 0 }];
+                    const MAX_DEPTH = 5;
+                    const MAX_DIRS = 1500;
+                    let visitedDirs = 0;
+
+                    while (queue.length > 0 && remainingExact.size > 0 && visitedDirs < MAX_DIRS) {
+                        const current = queue.shift();
+                        visitedDirs++;
+
+                        const curName = current.handle.name;
+                        const curLower = curName.toLowerCase();
+                        let matchedIndex = -1;
+                        if (remainingExact.has(curName)) {
+                            matchedIndex = remainingExact.get(curName);
+                        } else if (remainingLower.has(curLower)) {
+                            matchedIndex = remainingLower.get(curLower);
+                        }
+
+                        if (matchedIndex !== -1 && !matchedHandles.has(matchedIndex)) {
+                            const targetName = selectedFolders[matchedIndex].name;
+                            matchedHandles.set(matchedIndex, { name: curName, handle: current.handle });
+                            remainingExact.delete(targetName);
+                            remainingLower.delete(targetName.toLowerCase());
+                            if (remainingExact.size === 0) break;
+                        }
+
+                        if (current.depth >= MAX_DEPTH) continue;
+
+                        try {
+                            for await (const entry of current.handle.values()) {
+                                if (entry.kind !== "directory") continue;
+                                const entryLower = entry.name.toLowerCase();
+                                if (entry.name.startsWith(".") || skipDirNames.has(entryLower)) continue;
+                                queue.push({ handle: entry, depth: current.depth + 1 });
+                            }
+                        } catch (scanErr) {
+                            // Unlesbare System-Unterordner überspringen
+                        }
+                    }
+
+                    if (matchedHandles.size === 0) {
+                        setStatusMessage(`Keinen der ${unlinkedEntries.length} fehlenden Ordner in "${parentHandle.name}" gefunden.`);
+                        return;
+                    }
+
+                    let linkedCount = 0;
+                    let totalNewImages = 0;
+                    for (const [idx, match] of matchedHandles.entries()) {
+                        try {
+                            setStatusMessage(`Lade Bilder aus "${match.name}"...`, 0);
+                            const files = await scanFilesRecursively(match.handle, match.name);
+                            selectedFolders[idx] = {
+                                name: match.name,
+                                handle: match.handle,
+                                files,
+                                isFallback: false,
+                                status: "linked",
+                                expectedCount: files.length
+                            };
+                            await saveFolderToDB(match.name, match.handle);
+                            linkedCount++;
+                            totalNewImages += files.length;
+                        } catch (e) {
+                            console.warn("Fehler beim Scannen des zugeordneten Ordners:", match.name, e);
+                        }
+                    }
+
+                    rebuildMasterFileList();
+                    await checkSavedFoldersState();
+
+                    const stillUnlinked = selectedFolders.filter(f => f.status === "unlinked").length;
+                    if (stillUnlinked === 0) {
+                        setStatusMessage(`✅ ${linkedCount} Ordner automatisch verknüpft (${totalNewImages} Bilder geladen)!`, 6000);
+                    } else {
+                        setStatusMessage(`✅ ${linkedCount} Ordner verknüpft (${totalNewImages} Bilder). Noch ${stillUnlinked} offen – ggf. weiteren Überordner wählen.`, 6500);
+                    }
+                    return;
+                } catch (err) {
+                    if (err && err.name === "AbortError") {
+                        return;
+                    }
+                }
+            }
+
+            if (parentMatchInput) {
+                parentMatchInput.value = "";
+                parentMatchInput.click();
+            }
+        }
+
+        function handleParentMatchFallbackFiles(fileList) {
+            if (!fileList || fileList.length === 0) return;
+            const unlinkedMap = new Map();
+            selectedFolders.forEach((folder, idx) => {
+                if (folder.status === "unlinked") {
+                    unlinkedMap.set(folder.name.toLowerCase(), idx);
+                }
+            });
+            if (unlinkedMap.size === 0) return;
+
+            const grouped = new Map(); // idx -> { matchedName, files: [] }
+            for (let i = 0; i < fileList.length; i++) {
+                const file = fileList[i];
+                if (!file.name.match(/\.(jpg|jpeg|png|gif|webp|bmp|avif|svg)$/i) && !file.type.startsWith("image/")) {
+                    continue;
+                }
+                const relPath = (file.webkitRelativePath || "").replace(/\\/g, "/");
+                if (!relPath || !relPath.includes("/")) continue;
+                const dirParts = relPath.split("/").slice(0, -1);
+
+                for (let p = 0; p < dirParts.length; p++) {
+                    const segLower = dirParts[p].toLowerCase();
+                    if (unlinkedMap.has(segLower)) {
+                        const targetIdx = unlinkedMap.get(segLower);
+                        const matchedName = dirParts[p];
+                        const subFolder = dirParts.slice(p).join("/");
+                        const fullPath = subFolder + "/" + file.name;
+                        if (!grouped.has(targetIdx)) {
+                            grouped.set(targetIdx, { matchedName, files: [] });
+                        }
+                        grouped.get(targetIdx).files.push({
+                            file,
+                            folder: subFolder,
+                            path: fullPath,
+                            parentHandle: null
+                        });
+                        break;
+                    }
+                }
+            }
+
+            if (grouped.size === 0) {
+                setStatusMessage("Keinen der fehlenden Ordner im gewählten Überordner gefunden.");
+                return;
+            }
+
+            let linkedCount = 0;
+            let totalImages = 0;
+            grouped.forEach((data, idx) => {
+                selectedFolders[idx] = {
+                    name: data.matchedName,
+                    handle: null,
+                    files: data.files,
+                    isFallback: true,
+                    status: "linked",
+                    expectedCount: data.files.length
+                };
+                linkedCount++;
+                totalImages += data.files.length;
+            });
+
+            rebuildMasterFileList();
+            const stillUnlinked = selectedFolders.filter(f => f.status === "unlinked").length;
+            if (stillUnlinked === 0) {
+                setStatusMessage(`✅ ${linkedCount} Ordner automatisch verknüpft (${totalImages} Bilder geladen)!`, 6000);
+            } else {
+                setStatusMessage(`✅ ${linkedCount} Ordner verknüpft (${totalImages} Bilder). Noch ${stillUnlinked} offen.`, 6500);
+            }
+        }
+
+        // --- Ordnerliste exportieren & importieren (Meine Ordner.json) ---
+        async function exportFolderList() {
+            let folderItems = selectedFolders.map(f => ({
+                name: f.name,
+                imageCount: (f.status || "linked") === "linked" ? (f.files ? f.files.length : 0) : (typeof f.expectedCount === "number" ? f.expectedCount : null)
+            }));
+
+            // Falls im Widget noch nichts aktiv geladen wurde, gespeicherte Ordner aus IndexedDB heranziehen
+            if (folderItems.length === 0) {
+                const saved = await getSavedFoldersFromDB();
+                folderItems = saved
+                    .filter(item => item && item.name)
+                    .map(item => ({ name: item.name, imageCount: null }));
+            }
+
+            if (folderItems.length === 0) {
+                if (isRunning) showSetup();
+                setStatusMessage("Keine Ordner zum Exportieren vorhanden.");
+                return;
+            }
+
+            const payload = {
+                type: "clavis-browser-slideshow-folders",
+                version: 1,
+                exportedAt: new Date().toISOString(),
+                settings: {
+                    interval: intervalSelect ? intervalSelect.value : state.interval,
+                    effect: effectSelect ? effectSelect.value : state.effect,
+                    dynamicPlacement: Boolean(dynamicCheckbox ? dynamicCheckbox.checked : state.dynamicPlacement)
+                },
+                folders: folderItems
+            };
+
+            const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "Meine Ordner.json";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+            setStatusMessage(`💾 Ordnerliste mit ${folderItems.length} Ordner(n) als "Meine Ordner.json" exportiert.`, 5500);
+        }
+
+        function importFolderList() {
+            if (folderImportInput) {
+                folderImportInput.value = "";
+                folderImportInput.click();
+            }
+        }
+
+        async function handleFolderListImportFile(file) {
+            if (!file) return;
+            try {
+                const text = await file.text();
+                const parsed = JSON.parse(text);
+
+                let rawFolders = [];
+                if (Array.isArray(parsed)) {
+                    rawFolders = parsed;
+                } else if (parsed && Array.isArray(parsed.folders)) {
+                    rawFolders = parsed.folders;
+                } else {
+                    if (isRunning) showSetup();
+                    setStatusMessage("Ungültige Datei: Keine Ordnerliste gefunden.");
+                    return;
+                }
+
+                // Ordnernamen normalisieren & Duplikate vermeiden
+                const seen = new Set();
+                const importedEntries = [];
+                rawFolders.forEach(entry => {
+                    const name = typeof entry === "string"
+                        ? entry.trim()
+                        : (entry && typeof entry.name === "string" ? entry.name.trim() : "");
+                    if (!name) return;
+                    const key = name.toLowerCase();
+                    if (seen.has(key)) return;
+                    seen.add(key);
+                    const expectedCount = (entry && typeof entry.imageCount === "number") ? entry.imageCount : null;
+                    importedEntries.push({ name, expectedCount });
+                });
+
+                if (importedEntries.length === 0) {
+                    if (isRunning) showSetup();
+                    setStatusMessage("Die ausgewählte JSON-Datei enthält keine Ordner.");
+                    return;
+                }
+
+                // Einstellungen aus JSON übernehmen, falls vorhanden
+                if (parsed && parsed.settings && typeof parsed.settings === "object") {
+                    if (parsed.settings.interval && intervalSelect) {
+                        const val = String(parsed.settings.interval);
+                        if (Array.from(intervalSelect.options).some(opt => opt.value === val)) {
+                            intervalSelect.value = val;
+                        }
+                    }
+                    if (parsed.settings.effect && effectSelect) {
+                        const val = String(parsed.settings.effect);
+                        if (Array.from(effectSelect.options).some(opt => opt.value === val)) {
+                            effectSelect.value = val;
+                        }
+                    }
+                    if (typeof parsed.settings.dynamicPlacement === "boolean" && dynamicCheckbox) {
+                        dynamicCheckbox.checked = parsed.settings.dynamicPlacement;
+                    }
+                    persistSettings();
+                }
+
+                if (isRunning) showSetup();
+                setStatusMessage(`Importiere ${importedEntries.length} Ordner...`, 0);
+
+                // Vorhandene Handles aus aktueller Sitzung sicherheitshalber in den Handle-Cache schreiben
+                const currentLinkedMap = new Map();
+                for (const f of selectedFolders) {
+                    if (f && f.name) {
+                        if (f.handle) {
+                            await cacheFolderHandleInDB(f.name, f.handle);
+                        }
+                        if ((f.status || "linked") === "linked" && Array.isArray(f.files) && f.files.length > 0) {
+                            currentLinkedMap.set(f.name.toLowerCase(), f);
+                        }
+                    }
+                }
+
+                const knownHandles = await getAllKnownHandlesFromDB();
+                const handleExactMap = new Map();
+                const handleLowerMap = new Map();
+                knownHandles.forEach(item => {
+                    if (item && item.name && item.handle) {
+                        handleExactMap.set(item.name, item.handle);
+                        const lower = item.name.toLowerCase();
+                        if (!handleLowerMap.has(lower)) {
+                            handleLowerMap.set(lower, item.handle);
+                        }
+                    }
+                });
+
+                // Aktive Liste in SlideshowDB ersetzen (Handle-Cache bleibt erhalten!)
+                await clearFoldersInDB();
+
+                const nextSelectedFolders = [];
+                let autoLinkedCount = 0;
+                let needsPermCount = 0;
+                let unlinkedCount = 0;
+
+                for (const entry of importedEntries) {
+                    const existingActive = currentLinkedMap.get(entry.name.toLowerCase());
+                    if (existingActive && existingActive.handle) {
+                        nextSelectedFolders.push({
+                            name: existingActive.name,
+                            handle: existingActive.handle,
+                            files: existingActive.files,
+                            isFallback: false,
+                            status: "linked",
+                            expectedCount: existingActive.files.length
+                        });
+                        await saveFolderToDB(existingActive.name, existingActive.handle);
+                        autoLinkedCount++;
+                        continue;
+                    }
+
+                    const cachedHandle = handleExactMap.get(entry.name) || handleLowerMap.get(entry.name.toLowerCase()) || null;
+                    if (cachedHandle && typeof cachedHandle.queryPermission === "function") {
+                        try {
+                            const perm = await cachedHandle.queryPermission({ mode: "read" });
+                            if (perm === "granted") {
+                                const files = await scanFilesRecursively(cachedHandle, cachedHandle.name || entry.name);
+                                nextSelectedFolders.push({
+                                    name: cachedHandle.name || entry.name,
+                                    handle: cachedHandle,
+                                    files,
+                                    isFallback: false,
+                                    status: "linked",
+                                    expectedCount: files.length
+                                });
+                                await saveFolderToDB(cachedHandle.name || entry.name, cachedHandle);
+                                autoLinkedCount++;
+                                continue;
+                            } else {
+                                nextSelectedFolders.push({
+                                    name: cachedHandle.name || entry.name,
+                                    handle: cachedHandle,
+                                    files: [],
+                                    isFallback: false,
+                                    status: "needs-permission",
+                                    expectedCount: entry.expectedCount
+                                });
+                                await saveFolderToDB(cachedHandle.name || entry.name, cachedHandle);
+                                needsPermCount++;
+                                continue;
+                            }
+                        } catch (permErr) {
+                            // Handle nicht mehr gültig -> als unlinked einordnen
+                        }
+                    }
+
+                    if (existingActive && existingActive.isFallback) {
+                        nextSelectedFolders.push({
+                            name: existingActive.name,
+                            handle: null,
+                            files: existingActive.files,
+                            isFallback: true,
+                            status: "linked",
+                            expectedCount: existingActive.files.length
+                        });
+                        autoLinkedCount++;
+                        continue;
+                    }
+
+                    nextSelectedFolders.push({
+                        name: entry.name,
+                        handle: null,
+                        files: [],
+                        isFallback: false,
+                        status: "unlinked",
+                        expectedCount: entry.expectedCount
+                    });
+                    unlinkedCount++;
+                }
+
+                selectedFolders = nextSelectedFolders;
+                rebuildMasterFileList();
+                await checkSavedFoldersState();
+
+                if (unlinkedCount === 0 && needsPermCount === 0) {
+                    setStatusMessage(`✅ ${autoLinkedCount} Ordner aus "${file.name}" direkt wiederhergestellt!`, 6000);
+                } else {
+                    const parts = [];
+                    if (autoLinkedCount > 0) parts.push(`${autoLinkedCount} geladen`);
+                    if (needsPermCount > 0) parts.push(`${needsPermCount} zum Reaktivieren`);
+                    if (unlinkedCount > 0) parts.push(`${unlinkedCount} noch zu verknüpfen`);
+                    setStatusMessage(`📂 Importiert: ${parts.join(", ")}.`, 7000);
+                }
+            } catch (err) {
+                console.error("Fehler beim Importieren der Ordnerliste:", err);
+                if (isRunning) showSetup();
+                setStatusMessage("Fehler beim Lesen der JSON-Datei.");
+            }
+        }
+
         async function restoreSavedFolders() {
             const saved = await getSavedFoldersFromDB();
             if (saved.length === 0) return;
             let loadedAny = false;
             for (const item of saved) {
-                if (selectedFolders.some(f => f.name === item.name)) continue;
+                const existingIdx = selectedFolders.findIndex(f => f.name === item.name);
+                if (existingIdx !== -1 && (selectedFolders[existingIdx].status || "linked") === "linked") continue;
                 try {
                     const perm = await item.handle.requestPermission({ mode: "read" });
                     if (perm === "granted") {
                         setStatusMessage(`Lade "${item.name}"...`, 0);
                         const files = await scanFilesRecursively(item.handle, item.name);
+                        const linkedObj = {
+                            name: item.name,
+                            handle: item.handle,
+                            files: files,
+                            isFallback: false,
+                            status: "linked",
+                            expectedCount: files.length
+                        };
+                        if (existingIdx !== -1) {
+                            selectedFolders[existingIdx] = linkedObj;
+                        } else {
+                            selectedFolders.push(linkedObj);
+                        }
                         if (files.length > 0) {
-                            selectedFolders.push({
-                                name: item.name,
-                                handle: item.handle,
-                                files: files,
-                                isFallback: false
-                            });
                             loadedAny = true;
                         }
                     }
@@ -4596,7 +5292,7 @@ document.addEventListener('DOMContentLoaded', () => {
             try {
                 const existingPaths = new Set(masterImageFiles.map(m => m.path));
                 for (const folder of selectedFolders) {
-                    if (!folder.isFallback && folder.handle) {
+                    if (!folder.isFallback && folder.handle && (folder.status || "linked") === "linked") {
                         const scanned = await scanFilesRecursively(folder.handle, folder.name);
                         folder.files = scanned;
                         for (const fObj of scanned) {
@@ -4745,6 +5441,8 @@ document.addEventListener('DOMContentLoaded', () => {
         state.showSetup = showSetup;
         state.rescanFolders = rescanFolders;
         state.togglePause = togglePause;
+        state.exportFolders = exportFolderList;
+        state.importFolders = importFolderList;
         state.cleanup = cleanup;
 
         // --- Event-Listener verknüpfen ---
@@ -4761,7 +5459,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (filesInput) {
             filesInput.addEventListener("change", (e) => handleFolderInputFiles(e.target.files, true));
         }
+        if (folderImportInput) {
+            folderImportInput.addEventListener("change", (e) => {
+                const file = e.target.files && e.target.files[0];
+                if (file) handleFolderListImportFile(file);
+            });
+        }
+        if (parentMatchInput) {
+            parentMatchInput.addEventListener("change", (e) => handleParentMatchFallbackFiles(e.target.files));
+        }
         if (restoreBtn) restoreBtn.addEventListener("click", () => restoreSavedFolders());
+        if (matchParentBtn) matchParentBtn.addEventListener("click", () => matchUnlinkedViaParentFolder());
         if (clearFoldersBtn) clearFoldersBtn.addEventListener("click", () => clearAllFolders());
         if (startBtn) startBtn.addEventListener("click", () => startSlideshow());
 

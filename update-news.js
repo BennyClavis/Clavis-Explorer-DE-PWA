@@ -28,6 +28,18 @@
 
 window.CLAVIS_UPDATE_NEWS = [
     {
+        id: '2026-12-26-browser-slideshow-folder-export-import',
+        date: '2026-12-26',
+        version: 'v1.0.9',
+        title: 'Browser-Slideshow Widget: Ordnerliste exportieren & importieren (.json)',
+        items: [
+            'Neue Menüpunkte „Ordnerliste exportieren (.json)“ (Standard-Dateiname „Meine Ordner.json“) und „Ordnerliste importieren (.json)“ direkt im Widget-Menü der Browser-Slideshow – inklusive Sicherung von Anzeigedauer, Übergangseffekt und dynamischer Platzierung.',
+            'Intelligenter lokaler Handle-Cache in der IndexedDB (SlideshowDB v3): Bereits bekannte Ordner lassen sich beim Wechseln zwischen verschiedenen Ordner-Sets (z. B. Urlaub.json / Familie.json) im selben Browser direkt wiederherstellen.',
+            'Komfortable Wiederherstellung nach Browser-Reset oder auf einem neuen Gerät: Noch nicht verknüpfte Ordner aus der importierten JSON erscheinen übersichtlich mit eigenem „📂 Verknüpfen“-Button sowie dem neuen Button „🔍 Überordner automatisch zuordnen“, um alle passenden Unterordner in einem gemeinsamen Hauptordner mit nur einem Klick wieder zu verbinden.',
+            'Hinweis zu Firefox: Da Firefox die File System Access API (dauerhafte Ordner-Handles in der IndexedDB) aktuell noch nicht unterstützt, lassen sich importierte Ordner in Firefox technisch bedingt nur für die laufende Sitzung zuordnen und müssen nach einem Neustart ggf. einzeln neu verknüpft werden. In Chromium-Browsern (z. B. Chrome, Brave, Edge, Vivaldi) funktioniert die dauerhafte Wiederherstellung inkl. automatischer Überordner-Zuordnung vollständig.'
+        ]
+    },
+    {
         id: '2026-12-21-yt-vmusic-flow-widget',
         date: '2026-12-21',
         version: 'v1.0.8',
